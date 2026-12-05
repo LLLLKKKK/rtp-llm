@@ -1,0 +1,877 @@
+# -*- coding: utf-8 -*-
+"""Qwen3.5 GDN/FullAttn/MoE layer math ops and SSOT-staged SPMD prefill execution."""
+from __future__ import annotations
+
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+
+from rtp_llm.tpu.worker.models.qwen35.batching import SpmdForwardOutput, resolve_linear_slots_fallback
+from rtp_llm.tpu.worker.models.qwen35.config import LAYER_LINEAR, Qwen35Config
+from rtp_llm.tpu.worker.models.qwen35.cp_attn import _cp_full_attn
+from rtp_llm.tpu.worker.models.qwen35.gdn_prefill import _conv1d_multi_seq, _gdn_multi_seq_recurrence
+from rtp_llm.tpu.worker.models.qwen35.weights import Qwen35LayerWeights
+from rtp_llm.tpu.worker.modules.attention import gdn_kda as mod_gdn, gqa_rpa as mod_rpa
+from rtp_llm.tpu.worker.modules.base import linear as mod_linear, multimodal as mod_mm, norms as mod_norms, rope as mod_rope
+from rtp_llm.tpu.worker.modules.moe import ep_moe as mod_ep, router as mod_router
+from rtp_llm.tpu.worker.runtime import async_chain as rt_async, batch_meta as rt_meta, pd_wire as rt_pd, spmd_mesh as rt_mesh
+from rtp_llm.tpu.worker.weights import spec_bind as w_sb
+
+
+def moe_router_device(
+    x: Any,
+    gate_t: Any,
+    topk: int,
+    *,
+    norm_topk_prob: bool = True,
+    jnp: Any = None,
+    lax: Any = None,
+    jax: Any = None,
+) -> Tuple[Any, Any]:
+    if jnp is None or lax is None or jax is None:
+        jax, lax, jnp = w_sb.require_worker_jax()
+    logits = lax.dot_general(
+        jnp.asarray(x, jnp.float32),
+        jnp.asarray(gate_t, jnp.float32),
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return mod_router.route_softmax_topk(
+        logits, int(topk), renorm=bool(norm_topk_prob), pre_softmax=False, norm_eps=1e-20, jnp=jnp, lax=lax, jax=jax
+    )
+
+
+def gdn_recurrent_step_batched_jax(
+    qkv: Any,
+    b_raw: Any,
+    a_raw: Any,
+    conv_in: Any,
+    rec_in: Any,
+    conv_weight: Any,
+    a_log: Any,
+    dt_bias: Any,
+    *,
+    nk: int,
+    nv: int,
+    dk: int,
+    dv: int,
+    ker: int,
+    jnp: Any = None,
+    lax: Any = None,
+) -> Tuple[Any, Any, Any]:
+    return mod_gdn.gdn_decode_xla_step(
+        qkv,
+        b_raw,
+        a_raw,
+        conv_in,
+        rec_in,
+        conv_weight,
+        a_log,
+        dt_bias,
+        nk=nk,
+        nv=nv,
+        dk=dk,
+        dv=dv,
+        ker=ker,
+        q=1,
+        v3_layout=False,
+        jnp=jnp,
+        lax=lax,
+    )
+
+
+def _dense_dot(x: Any, w: Any, s: Any, lax: Any, jnp: Any) -> Any:
+    if s is None:
+        return mod_linear.bf16_dot(x, w, transpose_rhs=False, out_dtype=jnp.float32, lax=lax, jnp=jnp)
+    w_arr = jnp.asarray(w)
+    w_f8 = lax.bitcast_convert_type(w_arr, jnp.float8_e4m3fn) if w_arr.dtype.kind in ("u", "i") else w_arr
+    s_arr = jnp.asarray(s, jnp.float32)
+    m_rows = int(x.shape[0]) if x.ndim == 2 else 0
+    if (
+        m_rows > 127
+        and w_f8.ndim == 2
+        and w_f8.dtype == jnp.float8_e4m3fn
+        and int(w_f8.shape[0]) % 128 == 0
+        and int(w_f8.shape[1]) % 128 == 0
+        and (
+            (s_arr.ndim == 1 and s_arr.size == int(w_f8.shape[1]))
+            or s_arr.shape == (1, int(w_f8.shape[1]))
+        )
+    ):
+        x_q, x_s = mod_linear.quantize_act_fp8(x, jnp=jnp)
+        acc = lax.dot_general(x_q, w_f8, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return acc * x_s * s_arr.reshape(1, -1)
+    return mod_linear.fp8_decode_linear_w8a16(x, w, s, w_is_nk=False, out_dtype=jnp.float32, lax=lax, jnp=jnp)
+
+
+def _swiglu_dot(x: Any, w_gu: Any, s_gu: Any, w_d: Any, s_d: Any, lax: Any, jnp: Any) -> Any:
+    g, u = jnp.split(_dense_dot(x, w_gu, s_gu, lax, jnp), 2, axis=-1)
+    return _dense_dot(mod_norms.silu_mul(g, u, jnp=jnp), w_d, s_d, lax, jnp)
+
+
+def _eval_ffn_layer(
+    x: Any,
+    lw: Qwen35LayerWeights,
+    is_moe: bool,
+    topk: int,
+    n_experts: int,
+    ep_ax: Any,
+    ep_sz: int,
+    tp_ax: Any,
+    tp_sz: int,
+    gmm_pre: bool,
+    jax: Any,
+    jnp: Any,
+    lax: Any,
+    *,
+    override_w: Optional[Tuple[Any, Any, Any, Any]] = None,
+    cp_sz: int = 1,
+    sharded_tokens: Optional[bool] = None,
+) -> Any:
+    del gmm_pre, cp_sz
+    if not is_moe:
+        out = _swiglu_dot(x, lw.w_dgu, lw.s_dgu, lw.w_dd, lw.s_dd, lax, jnp)
+        return lax.psum(out, tp_ax) if tp_ax is not None and tp_sz > 1 else out
+    tw, ti = moe_router_device(x, lw.gate_t, topk, jnp=jnp, lax=lax, jax=jax)
+    w13, s13, w2, s2 = override_w if override_w is not None else (lw.w13, lw.s13, lw.w2, lw.s2)
+    s3 = lambda s: (s[:, :, 0, :] if (s is not None and s.ndim == 4) else s)
+    s13_3, s2_3 = s3(s13), s3(s2)
+    sh_tok = (
+        (int(ep_sz) > 1 and ep_ax is not None and ep_ax != tp_ax)
+        if sharded_tokens is None
+        else bool(sharded_tokens)
+    )
+    routed = mod_ep.ep_moe_allgather_gmm(
+        x,
+        tw,
+        ti,
+        w13,
+        w2,
+        s13_3,
+        s2_3,
+        ep_axis=ep_ax,
+        ep_size=max(1, int(ep_sz)),
+        tp_axis=tp_ax,
+        tp_size=int(tp_sz),
+        n_routed=n_experts,
+        activation="silu",
+        gmm_rhs_pre=True,
+        sharded_tokens=sh_tok,
+        model_key="qwen35",
+    )
+    if ep_sz <= 1 and tp_ax is not None and tp_sz > 1:
+        routed = lax.psum(routed, tp_ax)
+    if lw.w_sgu is not None:
+        sg = mod_norms.sigmoid(
+            lax.dot_general(x.astype(jnp.float32), lw.shared_gate_raw_t, (((1,), (0,)), ((), ()))), jnp=jnp
+        )
+        sh_l = _swiglu_dot(x, lw.w_sgu, lw.s_sgu, lw.w_sd, lw.s_sd, lax, jnp)
+        if tp_ax is not None and tp_sz > 1:
+            sh_l = lax.psum(sh_l, tp_ax)
+        routed = routed + (sh_l * sg.astype(sh_l.dtype)).astype(routed.dtype)
+    return routed
+
+
+def dec_moe_dense_fp8(x: Any, mw: Qwen35LayerWeights, topk: int, dp: int, jax: Any, jnp: Any, lax: Any) -> Any:
+    return _eval_ffn_layer(
+        x,
+        mw,
+        True,
+        topk,
+        int(mw.gate_t.shape[1]),
+        (("dp",) if dp > 1 else None),
+        max(1, int(dp)),
+        None,
+        1,
+        True,
+        jax,
+        jnp,
+        lax,
+    )
+
+
+def dec_moe_dense_w4(x: Any, mw: Qwen35LayerWeights, topk: int, dp: int, jax: Any, jnp: Any, lax: Any) -> Any:
+    w13, s13, w2, s2 = mw.w13, mw.s13, mw.w2, mw.s2
+    e, k, n2 = int(w13.shape[0]), int(w13.shape[1]), int(w13.shape[2])
+    m, g1, g2 = int(w2.shape[1]), int(s13.shape[1]), int(s2.shape[1])
+    w13_bf = (w13.reshape(e, g1, k // g1, n2).astype(jnp.bfloat16) * s13.astype(jnp.bfloat16)).reshape(e, k, n2)
+    w2_bf = (w2.reshape(e, g2, m // g2, k).astype(jnp.bfloat16) * s2.astype(jnp.bfloat16)).reshape(e, m, k)
+    return _eval_ffn_layer(
+        x,
+        mw,
+        True,
+        topk,
+        int(mw.gate_t.shape[1]),
+        (("dp",) if dp > 1 else None),
+        max(1, int(dp)),
+        None,
+        1,
+        True,
+        jax,
+        jnp,
+        lax,
+        override_w=(w13_bf, None, w2_bf, None),
+    )
+
+
+def _merge_replicated_u16(lax: Any, jnp: Any, po: Any, pn: Any, axis: str) -> Any:
+    u_o = lax.bitcast_convert_type(po, jnp.uint16).astype(jnp.int32)
+    u_n = lax.bitcast_convert_type(pn, jnp.uint16).astype(jnp.int32)
+    return lax.bitcast_convert_type((u_o ^ lax.psum(u_o ^ u_n, axis)).astype(jnp.uint16), po.dtype)
+
+
+def _full_attn_block(
+    xn: Any,
+    lw: Qwen35LayerWeights,
+    cfg: Qwen35Config,
+    lcfg: Qwen35Config,
+    kv_l: Any,
+    cos: Any,
+    sin: Any,
+    is_prefill: bool,
+    n_decode: int,
+    seq_lens: Any,
+    cu_q: Any,
+    bt_loc: Any,
+    n_real: Any,
+    tb: int,
+    cp_ax: Any,
+    cp_sz: int,
+    tp_ax: Any,
+    tp_sz: int,
+    sm_scale: float,
+    jnp: Any,
+    lax: Any,
+    *,
+    active_mask: Any = None,
+) -> Tuple[Any, Any]:
+    nh_l, nkv_l, hd = lcfg.num_attention_heads, lcfg.num_key_value_heads, cfg.head_dim
+    qr = _dense_dot(xn, lw.q_w, lw.q_s, lax, jnp)
+    if cfg.attn_output_gate:
+        q4 = qr.reshape(-1, nh_l, 2, hd)
+        q_h, gate = q4[:, :, 0, :], q4[:, :, 1, :].reshape(-1, nh_l * hd)
+    else:
+        q_h, gate = qr.reshape(-1, nh_l, hd), None
+    k_h = _dense_dot(xn, lw.k_w, lw.k_s, lax, jnp).reshape(-1, nkv_l, hd)
+    v_h = _dense_dot(xn, lw.v_w, lw.v_s, lax, jnp).reshape(-1, nkv_l, hd)
+    q_r = mod_rope.apply_partial_rope(
+        mod_norms.zero_centered_rms_norm(q_h, lw.q_norm, eps=cfg.rms_norm_eps, out_dtype=q_h.dtype, jnp=jnp, lax=lax),
+        cos,
+        sin,
+        jnp=jnp,
+    )
+    k_r = mod_rope.apply_partial_rope(
+        mod_norms.zero_centered_rms_norm(k_h, lw.k_norm, eps=cfg.rms_norm_eps, out_dtype=k_h.dtype, jnp=jnp, lax=lax),
+        cos,
+        sin,
+        jnp=jnp,
+    )
+    kv_dt = kv_l.dtype
+    q_r, k_r, v_h = q_r.astype(kv_dt), k_r.astype(kv_dt), v_h.astype(kv_dt)
+    if not is_prefill:
+        rpa_fn = mod_rpa.resolve_rpa_fn(head_dim=hd)
+        bt_in = bt_loc if active_mask is None else jnp.where(active_mask[:, None], bt_loc, jnp.int32(-1))
+        meta = mod_rpa.build_rpa_decode_meta(bt_in, seq_lens, int(kv_l.shape[0]), jnp)
+        core, kv_out = rpa_fn(
+            q_r,
+            k_r,
+            v_h,
+            kv_l,
+            meta.kvl_safe,
+            meta.bt_safe,
+            jnp.arange(int(bt_loc.shape[0]) + 1, dtype=jnp.int32),
+            meta.dist_safe,
+            update_kv_cache=True,
+            sm_scale=sm_scale,
+        )
+    elif cp_ax is not None and cp_sz > 1:
+        core, kv_out = _cp_full_attn(q_r, k_r, v_h, kv_l, seq_lens, cu_q, bt_loc, None, n_real, tb, sm_scale, cp_ax, jnp, lax)
+        kv_out = _merge_replicated_u16(lax, jnp, kv_l, kv_out, cp_ax)
+    else:
+        rpa_fn = mod_rpa.resolve_rpa_fn(head_dim=hd)
+        act = (jnp.arange(int(seq_lens.shape[0]), dtype=jnp.int32) < n_real) if active_mask is None else active_mask
+        kv_lens = jnp.where(act, seq_lens + (cu_q[1:] - cu_q[:-1]), jnp.int32(0))
+        core, kv_out = rpa_fn(
+            q_r,
+            k_r,
+            v_h,
+            kv_l,
+            kv_lens,
+            bt_loc.reshape(-1),
+            cu_q,
+            jnp.asarray([n_decode, n_decode, n_real], jnp.int32),
+            update_kv_cache=True,
+            sm_scale=sm_scale,
+        )
+    cf = core.reshape(-1, nh_l * hd)
+    if gate is not None:
+        cf = cf * mod_norms.sigmoid(gate.astype(jnp.float32), jnp=jnp).astype(cf.dtype)
+    attn_out = _dense_dot(cf, lw.o_w, lw.o_s, lax, jnp)
+    return (lax.psum(attn_out, tp_ax) if tp_ax is not None and tp_sz > 1 else attn_out), kv_out
+
+
+def _run_transformer_layer(
+    x: Any,
+    lw: Qwen35LayerWeights,
+    kind: str,
+    is_moe: bool,
+    cfg: Qwen35Config,
+    lcfg: Qwen35Config,
+    c_in_l: Any,
+    r_in_l: Any,
+    lin_slots: Any,
+    fresh_mask: Any,
+    seq_act: Any,
+    kv_l: Any,
+    cos: Any,
+    sin: Any,
+    is_prefill: bool,
+    n_dec: int,
+    val: Any,
+    st: Any,
+    sid: Any,
+    sl: Any,
+    cu_q: Any,
+    bt: Any,
+    nr: Any,
+    sb: int,
+    tb: int,
+    cp_a: Any,
+    cp_s: int,
+    ep_a: Any,
+    ep_s: int,
+    tp_a: Any,
+    tp_s: int,
+    gmm_pre: bool,
+    sm: float,
+    jax: Any,
+    jnp: Any,
+    lax: Any,
+) -> Tuple[Any, Any, Any, Any]:
+    xn = mod_norms.zero_centered_rms_norm(x, lw.ln1, eps=cfg.rms_norm_eps, out_dtype=x.dtype, jnp=jnp, lax=lax)
+    c_out = r_out = kv_out = None
+    if kind == LAYER_LINEAR:
+        nk_l, nv_l = lcfg.linear_num_key_heads, lcfg.linear_num_value_heads
+        dk, dv, ker = cfg.linear_key_head_dim, cfg.linear_value_head_dim, cfg.linear_conv_kernel_dim
+        cdim_l, km1 = int(c_in_l.shape[1]), int(c_in_l.shape[2])
+        qkv = _dense_dot(xn, lw.qkv_w, lw.qkv_s, lax, jnp)
+        z = _dense_dot(xn, lw.z_w, lw.z_s, lax, jnp)
+        ar = _dense_dot(xn, lw.a_w, lw.a_s, lax, jnp)
+        br = _dense_dot(xn, lw.b_w, lw.b_s, lax, jnp)
+        if not is_prefill:
+            act_sl = seq_act & (lin_slots > 0)
+            fr_act = act_sl & fresh_mask
+            c_pre = c_in_l.at[lin_slots].set(
+                jnp.where(fr_act[:, None, None], jnp.zeros((int(lin_slots.shape[0]), cdim_l, km1), c_in_l.dtype), c_in_l[lin_slots])
+            ).at[0].set(c_in_l[0])
+            r_pre = r_in_l.at[lin_slots].set(
+                jnp.where(fr_act[:, None, None, None], jnp.zeros((int(lin_slots.shape[0]), nv_l, dk, dv), r_in_l.dtype), r_in_l[lin_slots])
+            ).at[0].set(r_in_l[0])
+            if mod_gdn.can_use_pallas_gdn_decode(1, c_pre, r_pre, int(qkv.shape[-1]), dk, dv, jax):
+                core, c_out, r_out = mod_gdn.gdn_decode_pallas_step(
+                    qkv,
+                    br,
+                    ar,
+                    c_pre,
+                    r_pre,
+                    lw.conv1d,
+                    lw.A_log,
+                    lw.dt_bias,
+                    mod_gdn.build_gdn_decode_meta(int(qkv.shape[0]), jnp, slots=lin_slots, active_mask=seq_act),
+                    nk=nk_l,
+                    nv=nv_l,
+                    dk=dk,
+                    dv=dv,
+                    ker=ker,
+                    jnp=jnp,
+                    v3_layout=False,
+                )
+            else:
+                core, c_out, r_out = mod_gdn.gdn_decode_xla_step(
+                    qkv,
+                    br,
+                    ar,
+                    c_pre,
+                    r_pre,
+                    lw.conv1d,
+                    lw.A_log,
+                    lw.dt_bias,
+                    nk=nk_l,
+                    nv=nv_l,
+                    dk=dk,
+                    dv=dv,
+                    ker=ker,
+                    q=1,
+                    slots=lin_slots,
+                    v3_layout=False,
+                    jnp=jnp,
+                    lax=lax,
+                )
+            c_out = c_out.at[0].set(c_in_l[0])
+            r_out = r_out.at[0].set(r_in_l[0])
+        else:
+            has_seq = seq_act & (~fresh_mask) & (lin_slots > 0)
+            c_seq_in = jnp.where(has_seq[:, None, None], c_in_l[lin_slots], jnp.zeros((sb, cdim_l, km1), c_in_l.dtype))
+            r_seq_in = jnp.where(has_seq[:, None, None, None], r_in_l[lin_slots], jnp.zeros((sb, nv_l, dk, dv), r_in_l.dtype))
+            qkv_c, c_seq_out = _conv1d_multi_seq(qkv, lw.conv1d, c_seq_in, has_seq, val, st, sid, sb, ker, cp_a, cp_s, jnp, lax)
+            d_k = nk_l * dk
+            core, r_seq_out = _gdn_multi_seq_recurrence(
+                qkv_c[:, :d_k].reshape(-1, nk_l, dk),
+                qkv_c[:, d_k : 2 * d_k].reshape(-1, nk_l, dk),
+                qkv_c[:, 2 * d_k :].reshape(-1, nv_l, dv),
+                ar,
+                br,
+                lw.A_log,
+                lw.dt_bias,
+                r_seq_in,
+                has_seq,
+                val,
+                st,
+                sid,
+                sb,
+                n_dec,
+                False,
+                nk_l,
+                nv_l,
+                dk,
+                dv,
+                cp_a,
+                cp_s,
+                jnp,
+                lax,
+            )
+            w_ok = seq_act & (lin_slots > 0)
+            w_idx = jnp.where(w_ok, lin_slots, jnp.int32(0))
+            c_out = c_in_l.at[w_idx].set(jnp.where(w_ok[:, None, None], c_seq_out.astype(c_in_l.dtype), c_in_l[w_idx])).at[0].set(c_in_l[0])
+            r_out = r_in_l.at[w_idx].set(jnp.where(w_ok[:, None, None, None], r_seq_out.astype(r_in_l.dtype), r_in_l[w_idx])).at[0].set(r_in_l[0])
+        normed = mod_norms.gated_rms_norm(
+            core.reshape(-1, dv), z.reshape(-1, dv), lw.gdn_norm, gate_type="silu", eps=1e-6, out_dtype=x.dtype, jnp=jnp, lax=lax
+        ).reshape(int(x.shape[0]), nv_l * dv)
+        attn_out = _dense_dot(normed, lw.out_w, lw.out_s, lax, jnp)
+        if tp_a is not None and tp_s > 1:
+            attn_out = lax.psum(attn_out, tp_a)
+    else:
+        attn_out, kv_out = _full_attn_block(
+            xn,
+            lw,
+            cfg,
+            lcfg,
+            kv_l,
+            cos,
+            sin,
+            is_prefill,
+            n_dec,
+            sl,
+            cu_q,
+            bt,
+            nr,
+            tb,
+            cp_a,
+            cp_s,
+            tp_a,
+            tp_s,
+            sm,
+            jnp,
+            lax,
+            active_mask=seq_act,
+        )
+    h = x + attn_out
+    ffn_in = mod_norms.zero_centered_rms_norm(h, lw.ln2, eps=cfg.rms_norm_eps, out_dtype=h.dtype, jnp=jnp, lax=lax)
+    ffn_out = _eval_ffn_layer(
+        ffn_in,
+        lw,
+        is_moe,
+        cfg.num_experts_per_tok,
+        cfg.num_experts,
+        ep_a,
+        ep_s,
+        tp_a,
+        tp_s,
+        gmm_pre,
+        jax,
+        jnp,
+        lax,
+        cp_sz=int(cp_s),
+        sharded_tokens=(int(ep_s) > 1 and ep_a is not None and ep_a != tp_a),
+    )
+    return (h + ffn_out).astype(x.dtype), c_out, r_out, kv_out
+
+
+def _run_dp_verify_layer(
+    x: Any,
+    lw: Qwen35LayerWeights,
+    kind: str,
+    is_moe: bool,
+    cfg: Qwen35Config,
+    lcfg: Qwen35Config,
+    c_in_l: Any,
+    r_in_l: Any,
+    kv_l: Any,
+    cos: Any,
+    sin: Any,
+    sl_a: Any,
+    cu_q_a: Any,
+    bt_a: Any,
+    q_len: int,
+    ep_ax: Any,
+    ep_sz: int,
+    tp_ax: Any,
+    tp_sz: int,
+    gmm_pre: bool,
+    sm_scale: float,
+    jax: Any,
+    jnp: Any,
+    lax: Any,
+    verify_w: int = 0,
+) -> Any:
+    xn = mod_norms.zero_centered_rms_norm(x, lw.ln1, eps=cfg.rms_norm_eps, out_dtype=x.dtype, jnp=jnp, lax=lax)
+    c_out = r_out = kv_out = c_hist_stk = r_hist_stk = None
+    n_tok = int(x.shape[0])
+    q_lens = cu_q_a[1:] - cu_q_a[:-1]
+    vw = max(0, int(verify_w))
+    if kind == LAYER_LINEAR:
+        nk_l, nv_l = lcfg.linear_num_key_heads, lcfg.linear_num_value_heads
+        dk, dv, ker = cfg.linear_key_head_dim, cfg.linear_value_head_dim, cfg.linear_conv_kernel_dim
+        qkv = _dense_dot(xn, lw.qkv_w, lw.qkv_s, lax, jnp)
+        z = _dense_dot(xn, lw.z_w, lw.z_s, lax, jnp)
+        ar = _dense_dot(xn, lw.a_w, lw.a_s, lax, jnp)
+        br = _dense_dot(xn, lw.b_w, lw.b_s, lax, jnp)
+        c_cur, r_cur = c_in_l, r_in_l
+        c_hist = [c_cur] if vw > 0 else None
+        r_hist = [r_cur] if vw > 0 else None
+        core_all = jnp.zeros((n_tok, nv_l, dv), jnp.float32)
+        for s_t in range(int(q_len)):
+            tok_ix = jnp.clip(cu_q_a[:-1] + jnp.int32(s_t), 0, max(0, n_tok - 1))
+            act = s_t < q_lens
+            core_t, c_new, r_new = mod_gdn.gdn_decode_xla_step(
+                qkv[tok_ix],
+                br[tok_ix],
+                ar[tok_ix],
+                c_cur,
+                r_cur,
+                lw.conv1d,
+                lw.A_log,
+                lw.dt_bias,
+                nk=nk_l,
+                nv=nv_l,
+                dk=dk,
+                dv=dv,
+                ker=ker,
+                q=1,
+                v3_layout=False,
+                jnp=jnp,
+                lax=lax,
+            )
+            c_cur = jnp.where(act[:, None, None], c_new, c_cur)
+            r_cur = jnp.where(act[:, None, None, None], r_new, r_cur)
+            if vw > 0 and (s_t + 1) < vw and c_hist is not None and r_hist is not None:
+                c_hist.append(c_cur)
+                r_hist.append(r_cur)
+            core_all = core_all.at[jnp.where(act, tok_ix, jnp.int32(n_tok))].set(core_t[:, 0], mode="drop")
+        c_out, r_out = c_cur, r_cur
+        if vw > 0 and c_hist is not None and r_hist is not None:
+            while len(c_hist) < vw:
+                c_hist.append(c_cur)
+                r_hist.append(r_cur)
+            c_hist_stk = jnp.stack(c_hist[:vw], axis=1)
+            r_hist_stk = jnp.stack(r_hist[:vw], axis=1)
+        normed = mod_norms.gated_rms_norm(
+            core_all.reshape(-1, dv),
+            z.reshape(-1, dv),
+            lw.gdn_norm,
+            gate_type="silu",
+            eps=1e-6,
+            out_dtype=x.dtype,
+            jnp=jnp,
+            lax=lax,
+        ).reshape(n_tok, nv_l * dv)
+        attn_out = _dense_dot(normed, lw.out_w, lw.out_s, lax, jnp)
+    else:
+        nh_l, nkv_l, hd = lcfg.num_attention_heads, lcfg.num_key_value_heads, cfg.head_dim
+        qr = _dense_dot(xn, lw.q_w, lw.q_s, lax, jnp)
+        if cfg.attn_output_gate:
+            q4 = qr.reshape(-1, nh_l, 2, hd)
+            q_h, gate = q4[:, :, 0, :], q4[:, :, 1, :].reshape(-1, nh_l * hd)
+        else:
+            q_h, gate = qr.reshape(-1, nh_l, hd), None
+        k_h = _dense_dot(xn, lw.k_w, lw.k_s, lax, jnp).reshape(-1, nkv_l, hd)
+        v_h = _dense_dot(xn, lw.v_w, lw.v_s, lax, jnp).reshape(-1, nkv_l, hd)
+        q_r = mod_rope.apply_partial_rope(
+            mod_norms.zero_centered_rms_norm(q_h, lw.q_norm, eps=cfg.rms_norm_eps, out_dtype=q_h.dtype, jnp=jnp, lax=lax),
+            cos,
+            sin,
+            jnp=jnp,
+        )
+        k_r = mod_rope.apply_partial_rope(
+            mod_norms.zero_centered_rms_norm(k_h, lw.k_norm, eps=cfg.rms_norm_eps, out_dtype=k_h.dtype, jnp=jnp, lax=lax),
+            cos,
+            sin,
+            jnp=jnp,
+        )
+        kv_dt = kv_l.dtype
+        n_pages = int(kv_l.shape[0])
+        valid_row = jnp.any((bt_a >= 0) & (bt_a < n_pages), axis=-1) & (q_lens > 0)
+        n_valid = jnp.sum(valid_row, dtype=jnp.int32)
+        kv_lens = jnp.where(valid_row, jnp.maximum(sl_a, 0) + q_lens, jnp.int32(0))
+        bt_safe = jnp.clip(bt_a, 0, max(0, n_pages - 1)).reshape(-1)
+        dist = jnp.stack([jnp.int32(0), jnp.int32(0), n_valid])
+        core, kv_out = mod_rpa.resolve_rpa_fn(head_dim=hd)(
+            q_r.astype(kv_dt),
+            k_r.astype(kv_dt),
+            v_h.astype(kv_dt),
+            kv_l,
+            kv_lens,
+            bt_safe,
+            cu_q_a,
+            dist,
+            update_kv_cache=True,
+            sm_scale=sm_scale,
+        )
+        cf = core.reshape(-1, nh_l * hd)
+        if gate is not None:
+            cf = cf * mod_norms.sigmoid(gate.astype(jnp.float32), jnp=jnp).astype(cf.dtype)
+        attn_out = _dense_dot(cf, lw.o_w, lw.o_s, lax, jnp)
+    if tp_ax is not None and tp_sz > 1:
+        attn_out = lax.psum(attn_out, tp_ax)
+    h = x + attn_out
+    ffn_in = mod_norms.zero_centered_rms_norm(h, lw.ln2, eps=cfg.rms_norm_eps, out_dtype=h.dtype, jnp=jnp, lax=lax)
+    ffn_out = _eval_ffn_layer(
+        ffn_in,
+        lw,
+        is_moe,
+        cfg.num_experts_per_tok,
+        cfg.num_experts,
+        ep_ax,
+        ep_sz,
+        tp_ax,
+        tp_sz,
+        gmm_pre,
+        jax,
+        jnp,
+        lax,
+    )
+    out_h = (h + ffn_out).astype(x.dtype)
+    return (out_h, c_out, r_out, kv_out, c_hist_stk, r_hist_stk) if vw > 0 else (out_h, c_out, r_out, kv_out)
+
+
+def run_prefill_step(
+    executor: Any,
+    token_ids: Sequence[int],
+    seq_lens: Sequence[int],
+    cu_q: Sequence[int],
+    block_tables: Sequence[Sequence[int]],
+    cmp_lg: bool,
+    emit_pn: bool,
+    hidden_in: Any,
+    linear_slots: Optional[Sequence[int]],
+    n_decode: int,
+    mrope_pos: Any,
+    token_resolver: Optional[Callable[[Any], Any]] = None,
+    last_only: bool = False,
+    mm_features: Optional[Sequence[Any]] = None,
+    mm_feature_locs: Optional[Sequence[int]] = None,
+    staged_view: Any = None,
+) -> SpmdForwardOutput:
+    import numpy as np
+
+    jax, _, jnp = w_sb.require_worker_jax()
+    n_r, t_r = len(seq_lens), int(cu_q[-1])
+    cp_s = max(1, int(executor.mode_cfg.prefill_cp_size))
+    tb = (-(-executor.step_exec.pick_prefill_bucket(max(1, t_r)) // cp_s)) * cp_s
+    sb = int(executor.prefill_seq_cap_for(n_r))
+    mesh = executor.w.prefill_mesh
+    tax = "cp" if ("cp" in mesh.axis_names and cp_s > 1) else None
+    se = hidden_in is not None
+    tok_sh = rt_mesh.make_sharding(mesh, (tax, None) if tax else ())
+    pos_sh = rt_mesh.make_sharding(mesh, (tax,) if tax else ())
+    mpos_sh = rt_mesh.make_sharding(mesh, (None, tax) if tax else ())
+    if (
+        staged_view is not None
+        and int(staged_view.token_ids_d.shape[0]) == tb
+        and int(staged_view.seq_lens_d.shape[0]) == sb
+        and len(staged_view.positions_d.shape) == 2
+    ):
+        view = staged_view
+    else:
+        lin_fb = (
+            linear_slots
+            if linear_slots is not None
+            else resolve_linear_slots_fallback(None, block_tables, executor.gdn_pool.num_slots, n_r)
+        )
+        if mrope_pos is not None:
+            pos_in = np.asarray(mrope_pos, np.int32)
+        else:
+            p_np = np.asarray(rt_meta.infer_positions(cu_q, seq_lens), np.int32)
+            pos_in = np.broadcast_to(p_np[None, :], (3, len(p_np))).copy()
+        view = executor.ssot.stage_step_inplace(
+            token_ids=token_ids[:t_r],
+            positions=pos_in,
+            seq_lens=seq_lens,
+            cu_q=cu_q[: n_r + 1],
+            block_tables=block_tables,
+            linear_block_tables=list(lin_fb),
+            t_bucket=tb,
+            s_bucket=sb,
+        )
+    ssot = executor.ssot
+    ri = view.ring_idx
+    if se:
+        h_arr = jnp.asarray(hidden_in, jnp.bfloat16)
+        if int(h_arr.shape[0]) != tb:
+            h_arr = jnp.pad(h_arr, ((0, max(0, tb - int(h_arr.shape[0]))), (0, 0)))[:tb]
+        entry = jax.device_put(h_arr, tok_sh)
+        mm_emb_d = None
+        mm_mask_d = None
+    else:
+        if token_resolver is not None:
+            t_arr = jax.device_put(ssot._host_tok_ids[ri, :tb], executor.primary_device)
+            entry = jax.device_put(token_resolver(t_arr), pos_sh)
+        else:
+            entry = jax.device_put(ssot._host_tok_ids[ri, :tb], pos_sh)
+        if mm_features:
+            mm_emb_np, mm_mask_np = mod_mm.scatter_mm_slices_np(
+                mm_features, mm_feature_locs, (tb,), executor.cfg.hidden_size, [(0, t_r, (0,))], dtype=np.dtype(jnp.bfloat16)
+            )
+            mm_emb_d = jax.device_put(mm_emb_np, tok_sh)
+            mm_mask_d = jax.device_put(mm_mask_np, pos_sh)
+        else:
+            mm_emb_d, mm_mask_d = executor.zero_mm_buffers(tb, tok_sh, pos_sh)
+    pos_d = jax.device_put(ssot._host_positions[ri, :, :tb], mpos_sh) if executor._p_full > 0 else None
+    last_idx_np = np.zeros((sb,), np.int32)
+    real_last_n = 0
+    for s in range(min(n_r, sb)):
+        c0, c1 = int(cu_q[s]), int(cu_q[s + 1])
+        if c1 > c0:
+            last_idx_np[s] = max(0, min(tb - 1, c1 - 1))
+            real_last_n += 1
+    rep = executor._rep_pre
+    meta_tail = (
+        jax.device_put(ssot._host_seq_lens[ri, :sb], rep),
+        jax.device_put(ssot._host_cu_q[ri, : sb + 1], rep),
+        jax.device_put(ssot._host_bt[ri, :sb, : ssot.spec.p_max], rep),
+        jax.device_put(ssot._host_active_mask[ri, :sb], rep),
+        jax.device_put(ssot._host_linear_slots[ri, :sb], rep),
+        jax.device_put(ssot._host_fresh_mask[ri, :sb], rep),
+        jax.device_put(ssot._host_tok_seq_id[ri, :tb], pos_sh),
+        jnp.int32(n_decode),
+    )
+    last_tok_idx_d = jax.device_put(jnp.asarray(last_idx_np, jnp.int32), rep)
+    wv, _ = executor.w.stable_view(is_prefill=True, stage_entry=se, compute_logits=cmp_lg)
+    fin, pre_h, lg, fin_last, lg_last, pre_last = executor._run_groups_and_final(
+        is_prefill=True,
+        tb=tb,
+        sb=sb,
+        se=se,
+        cmp_lg=cmp_lg,
+        emit_pn=emit_pn,
+        has_mr=False,
+        entry=entry,
+        pos_a=pos_d,
+        meta_tail=meta_tail,
+        wv=wv,
+        mm_emb=mm_emb_d,
+        mm_mask=mm_mask_d,
+        last_tok_idx=last_tok_idx_d,
+    )
+    use_last = bool(last_only and fin_last is not None)
+    return SpmdForwardOutput(
+        fin_last if use_last else fin,
+        lg_last if use_last else lg,
+        pre_last if (use_last and pre_last is not None) else pre_h,
+        fin if executor.stage.is_last_stage else None,
+        pre_h,
+        real_last_n if use_last else n_r,
+        t_r,
+        use_last,
+    )
+
+
+def forward_split_by_s_max(
+    executor: Any,
+    token_ids: Sequence[int],
+    seq_lens: Sequence[int],
+    cu_q: Sequence[int],
+    block_tables: Sequence[Sequence[int]],
+    *,
+    compute_logits: bool,
+    emit_pre_norm_hidden: bool,
+    cfg_map: Optional[Mapping[str, Any]],
+    hidden_in: Any,
+    linear_slots: Optional[Sequence[int]],
+    mode: Optional[str],
+    mm_features: Optional[Sequence[Any]],
+    mm_feature_locs: Optional[Sequence[int]],
+    mrope_positions: Optional[Any],
+    token_resolver: Optional[Callable[[Any], Any]],
+    last_only: bool,
+) -> SpmdForwardOutput:
+    import numpy as np
+
+    w_sb.require_worker_jax()
+    n = len(seq_lens)
+    s_max = int(executor._s_max)
+    sub_outs: List[SpmdForwardOutput] = []
+    for s0 in range(0, n, s_max):
+        s1 = min(n, s0 + s_max)
+        t0, t1 = int(cu_q[s0]), int(cu_q[s1])
+        sub_cu = [int(cu_q[k]) - t0 for k in range(s0, s1 + 1)]
+        sub_mmf, sub_mml = (
+            mod_mm.rebase_mm_features_for_slices(mm_features, mm_feature_locs, [(t0, t1)])
+            if mm_features
+            else (None, None)
+        )
+        sub_outs.append(
+            executor.forward(
+                list(token_ids[t0:t1]),
+                list(seq_lens[s0:s1]),
+                sub_cu,
+                list(block_tables[s0:s1]),
+                all_decode=False,
+                compute_logits=compute_logits,
+                emit_pre_norm_hidden=emit_pre_norm_hidden,
+                cfg_map=cfg_map,
+                hidden_in=None if hidden_in is None else hidden_in[t0:t1],
+                linear_slots=None if linear_slots is None else list(linear_slots[s0:s1]),
+                mode=mode,
+                mm_features=sub_mmf,
+                mm_feature_locs=sub_mml,
+                mrope_positions=None if mrope_positions is None else mrope_positions[:, t0:t1],
+                token_resolver=token_resolver,
+                last_only=last_only,
+            )
+        )
+    use_last = all(o.is_last_only for o in sub_outs)
+    rows_of = lambda o: int(o.real_seqs if use_last else o.real_tokens)
+
+    def _cat_parts(parts: List[Tuple[Any, int]], width: int, *, preserve_dtype: bool = False) -> Any:
+        if any(rt_pd.is_jax_array(p) or rt_async.DeviceFuture in type(p).__mro__ for p, _ in parts):
+            return rt_async.ChunkedTensorFuture(
+                [(p, (0, nr)) for p, nr in parts],
+                hidden_size=width,
+                preserve_dtype=preserve_dtype,
+            )
+        return np.concatenate([np.ascontiguousarray(np.asarray(p)[:nr]) for p, nr in parts], axis=0)
+
+    hid = _cat_parts([(o.hidden, rows_of(o)) for o in sub_outs], int(executor.cfg.hidden_size))
+    l_parts = [(o.logits, rows_of(o)) for o in sub_outs if o.logits is not None]
+    lgs_w = (
+        int(l_parts[0][0].shape[1])
+        if l_parts and "shape" in dir(l_parts[0][0]) and l_parts[0][0].shape is not None
+        else int(executor.cfg.vocab_size)
+    )
+    lgs = _cat_parts(l_parts, lgs_w, preserve_dtype=True) if len(l_parts) == len(sub_outs) else None
+    p_parts = [(o.pre_norm_hidden, rows_of(o)) for o in sub_outs if o.pre_norm_hidden is not None]
+    pre_w = (
+        int(p_parts[0][0].shape[1])
+        if p_parts and "shape" in dir(p_parts[0][0]) and p_parts[0][0].shape is not None
+        else int(executor.cfg.hidden_size)
+    )
+    pre = _cat_parts(p_parts, pre_w) if len(p_parts) == len(sub_outs) else None
+    return SpmdForwardOutput(
+        hid,
+        lgs,
+        pre,
+        hid if executor.stage.is_last_stage else None,
+        pre,
+        sum(o.real_seqs for o in sub_outs),
+        sum(o.real_tokens for o in sub_outs),
+        use_last,
+    )
