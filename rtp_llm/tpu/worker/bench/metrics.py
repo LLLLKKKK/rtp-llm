@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Sequence
 from rtp_llm.tpu.worker.bench.contracts import (
     MODEL_FLOP_PRESETS,
     HardwarePeakSpec,
+    IterationSample,
     LatencySummary,
     ModelFlopSpec,
     PerfReport,
@@ -19,10 +20,12 @@ from rtp_llm.tpu.worker.bench.contracts import (
 
 __all__ = [
     "resolve_model_flops",
+    "compute_host_dispatch_fraction",
     "compute_latency_summary",
     "compute_skew_summary",
     "estimate_step_flops",
     "estimate_step_hbm_bytes",
+    "estimate_step_hbm_bytes_per_chip",
     "compute_utilization_summary",
     "format_markdown_table",
     "reports_to_json_payload",
@@ -95,22 +98,97 @@ def estimate_step_flops(workload: PerfWorkloadSpec, model: ModelFlopSpec) -> flo
     tokens = float(workload.tokens_per_step())
     dense = 2.0 * model.active_params_b * 1e9 * tokens
     heads_dim = float(model.num_layers) * model.num_q_heads * model.head_dim
+    cap = int(model.attn_span_cap) if "attn_span_cap" in dir(model) else 0
     if workload.phase == "prefill":
-        # QK^T and PV, each 2*S^2*H*D per sequence, halved by the causal mask.
-        attn = 2.0 * 2.0 * heads_dim * workload.batch_size * float(workload.prompt_len) ** 2 / 2.0
+        s = float(workload.prompt_len)
+        if cap <= 0:
+            # QK^T and PV, each 2*S^2*H*D per sequence, halved by the causal mask.
+            attn = 2.0 * 2.0 * heads_dim * workload.batch_size * s ** 2 / 2.0
+        else:
+            c = float(cap)
+            avg_vis = s / 2.0 if s <= c else c * (1.0 - c / (2.0 * s))
+            attn = 4.0 * heads_dim * float(workload.batch_size) * s * avg_vis
     else:
-        attn = 4.0 * heads_dim * tokens * float(workload.kv_cache_len)
+        kv = min(float(workload.kv_cache_len), float(cap)) if cap > 0 else float(workload.kv_cache_len)
+        attn = 4.0 * heads_dim * tokens * kv
     return dense + attn
 
 
 def estimate_step_hbm_bytes(workload: PerfWorkloadSpec, model: ModelFlopSpec) -> float:
-    """Analytic HBM traffic for one global step: weights once, KV read (non-prefill) and KV write."""
+    """Analytic global HBM traffic for one step: weights once, KV read (non-prefill) and KV write."""
     tokens = float(workload.tokens_per_step())
     kv_write = model.kv_bytes_per_token * tokens
-    total = model.weight_bytes_active + kv_write
+    pf_w_ovr = float(model.prefill_weight_bytes_override) if "prefill_weight_bytes_override" in dir(model) else 0.0
+    w_bytes = pf_w_ovr if (workload.phase == "prefill" and pf_w_ovr > 0.0) else model.weight_bytes_active
+    total = w_bytes + kv_write
     if workload.phase != "prefill":
-        total += model.kv_bytes_per_token * float(workload.kv_cache_len) * workload.batch_size
+        cap = int(model.attn_span_cap) if "attn_span_cap" in dir(model) else 0
+        kv = min(float(workload.kv_cache_len), float(cap)) if cap > 0 else float(workload.kv_cache_len)
+        total += model.kv_bytes_per_token * kv * workload.batch_size
     return total
+
+
+def _uses_dp_ep_bytes_model(workload: PerfWorkloadSpec, model: ModelFlopSpec) -> bool:
+    if workload.phase == "prefill":
+        return False
+    cfg = workload.runner_config
+    if "decode_parallel_mode" in cfg and cfg["decode_parallel_mode"] is not None:
+        dpm = str(cfg["decode_parallel_mode"]).strip().lower()
+        if dpm in ("dp_ep", "dp_tp_ep"):
+            return True
+        if dpm in ("tp_ep", "single"):
+            return False
+    if workload.model_flop_override is not None:
+        return False
+    return model.model_name in ("qwen38", "glm53")
+
+
+def estimate_step_hbm_bytes_per_chip(workload: PerfWorkloadSpec, model: ModelFlopSpec, num_chips: int) -> float:
+    """Analytic per-chip HBM traffic, accounting for DP+EP replicated vs EP-sharded weights."""
+    if num_chips < 1:
+        raise ValueError(f"num_chips must be >= 1, got {num_chips}")
+    per_chip_ovr = float(model.per_chip_hbm_bytes_override) if "per_chip_hbm_bytes_override" in dir(model) else 0.0
+    if per_chip_ovr > 0.0:
+        return per_chip_ovr
+    if _uses_dp_ep_bytes_model(workload, model):
+        cfg = workload.runner_config
+        q_toks = max(1, workload.tokens_per_step() // max(1, workload.batch_size))
+        ep_val = int(cfg["ep_size"]) if ("ep_size" in cfg and cfg["ep_size"]) else None
+        if "glm53" in model.model_name or workload.runner == "glm53":
+            from rtp_llm.tpu.worker.bench.glm53_flops import Glm53DecodeRooflineSpec, decode_bytes_per_chip
+
+            return decode_bytes_per_chip(
+                Glm53DecodeRooflineSpec(),
+                n_chips=num_chips,
+                batch_size=workload.batch_size,
+                q=q_toks,
+                ctx=workload.kv_cache_len,
+                ep=ep_val,
+            )["total_bytes"]
+        if "qwen38" in model.model_name or workload.runner == "qwen38":
+            from rtp_llm.tpu.worker.bench.qwen38_roofline import Qwen38RooflineSpec, decode_bytes_per_chip
+
+            kv_elem = 1 if ("fp8_kv" in cfg and cfg["fp8_kv"]) else 2
+            return decode_bytes_per_chip(
+                Qwen38RooflineSpec(),
+                n_chips=num_chips,
+                bucket=workload.batch_size,
+                q=q_toks,
+                kv_len=workload.kv_cache_len,
+                kv_elem_bytes=kv_elem,
+                ep=ep_val,
+            )["total_bytes"]
+    rep_w = float(model.replicated_weight_bytes_per_chip) if "replicated_weight_bytes_per_chip" in dir(model) else 0.0
+    if rep_w > 0.0 and workload.phase != "prefill":
+        sharded = max(0.0, estimate_step_hbm_bytes(workload, model) - rep_w)
+        return rep_w + sharded / float(num_chips)
+    return estimate_step_hbm_bytes(workload, model) / float(num_chips)
+
+
+def compute_host_dispatch_fraction(samples: Sequence[IterationSample]) -> float:
+    """Mean ratio of ``dispatch_ms / step_ms`` across samples (0.0 when empty)."""
+    ratios = [float(s.dispatch_ms) / float(s.step_ms) for s in samples if float(s.step_ms) > 0.0]
+    return sum(ratios) / float(len(ratios)) if ratios else 0.0
 
 
 def _unknown_utilization() -> UtilizationSummary:
@@ -145,24 +223,26 @@ def compute_utilization_summary(
     num_chips: int,
 ) -> UtilizationSummary:
     """MFU / HBM-bandwidth utilisation and roofline regime for a mean step time over ``num_chips`` devices."""
-    if num_chips < 1:
-        raise ValueError(f"num_chips must be >= 1, got {num_chips}")
+    eff_chips = int(workload.num_chips) if ("num_chips" in dir(workload) and workload.num_chips is not None) else int(num_chips)
+    if eff_chips < 1:
+        raise ValueError(f"num_chips must be >= 1, got {eff_chips}")
     if step_ms_mean <= 0.0:
         return _unknown_utilization()
     step_s = step_ms_mean / 1000.0
     tokens = float(workload.tokens_per_step())
     flops = estimate_step_flops(workload, model)
-    hbm_bytes = estimate_step_hbm_bytes(workload, model)
-    peak_tflops_total = hardware.peak_tflops(model.precision) * num_chips
+    hbm_bytes_per_chip = estimate_step_hbm_bytes_per_chip(workload, model, eff_chips)
+    hbm_bytes = hbm_bytes_per_chip * float(eff_chips)
+    peak_tflops_total = hardware.peak_tflops(model.precision) * eff_chips
     achieved_total = flops / step_s / 1e12
-    hbm_gb_s_per_chip = hbm_bytes / num_chips / step_s / 1e9
+    hbm_gb_s_per_chip = hbm_bytes_per_chip / step_s / 1e9
     intensity = flops / hbm_bytes if hbm_bytes > 0.0 else 0.0
     ridge = hardware.peak_tflops(model.precision) * 1e12 / (hardware.hbm_bw_gb_s_per_chip * 1e9)
     return UtilizationSummary(
         tokens_per_sec=tokens / step_s,
-        tokens_per_sec_per_chip=tokens / step_s / num_chips,
+        tokens_per_sec_per_chip=tokens / step_s / eff_chips,
         achieved_tflops_total=achieved_total,
-        achieved_tflops_per_chip=achieved_total / num_chips,
+        achieved_tflops_per_chip=achieved_total / eff_chips,
         mfu_pct=achieved_total / peak_tflops_total * 100.0,
         achieved_hbm_bw_gb_s_per_chip=hbm_gb_s_per_chip,
         hbm_bw_util_pct=hbm_gb_s_per_chip / hardware.hbm_bw_gb_s_per_chip * 100.0,

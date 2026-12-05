@@ -59,6 +59,10 @@ class ModelFlopSpec:
     kv_bytes_per_token_per_layer: float
     weight_bytes_per_param: float = 2.0
     precision: str = "bf16"
+    attn_span_cap: int = 0
+    prefill_weight_bytes_override: float = 0.0
+    replicated_weight_bytes_per_chip: float = 0.0
+    per_chip_hbm_bytes_override: float = 0.0
 
     @property
     def weight_bytes_active(self) -> float:
@@ -71,8 +75,35 @@ class ModelFlopSpec:
 
 # Approximate presets (B1 verifies against worker/models/*/config.py and may refine values only).
 MODEL_FLOP_PRESETS: Dict[str, ModelFlopSpec] = {
-    "qwen38": ModelFlopSpec("qwen38", 22.0, 235.0, 94, 4096, 64, 4, 128, 2048.0, 1.0, "fp8"),
-    "glm53": ModelFlopSpec("glm53", 32.0, 744.0, 78, 6144, 64, 1, 576, 1152.0, 0.5, "fp8"),
+    "qwen38": ModelFlopSpec(
+        "qwen38",
+        6.10,
+        125.7,
+        12,
+        2560,
+        24,
+        2,
+        256,
+        2144.0,
+        1.0,
+        "fp8",
+        attn_span_cap=2048,
+        prefill_weight_bytes_override=1.24e11,
+    ),
+    "glm53": ModelFlopSpec(
+        "glm53",
+        40.3,
+        744.0,
+        78,
+        6144,
+        64,
+        1,
+        544,
+        708.9,
+        0.77,
+        "fp8",
+        attn_span_cap=2048,
+    ),
     "qwen35": ModelFlopSpec("qwen35", 3.0, 35.0, 40, 2048, 16, 2, 256, 4096.0, 2.0, "bf16"),
     "qwen3": ModelFlopSpec("qwen3", 8.0, 8.0, 36, 4096, 32, 8, 128, 4096.0, 2.0, "bf16"),
     "mock": ModelFlopSpec("mock", 0.001, 0.001, 2, 64, 4, 2, 16, 128.0, 4.0, "bf16"),
@@ -151,6 +182,8 @@ class PerfWorkloadSpec:
     hardware_spec_name: str = "tpu7x"
     model_name: str = "mock"
     model_flop_override: Optional[ModelFlopSpec] = None
+    num_chips: Optional[int] = None
+    accept_rate: Optional[float] = None
 
     def validate(self) -> None:
         if self.phase not in PHASES:
@@ -163,6 +196,22 @@ class PerfWorkloadSpec:
             raise ValueError("invalid profile window")
         if self.hardware_spec_name not in HARDWARE_SPECS:
             raise ValueError(f"unknown hardware_spec_name {self.hardware_spec_name!r}")
+        if self.num_chips is not None and int(self.num_chips) < 1:
+            raise ValueError(f"num_chips must be >= 1, got {self.num_chips!r}")
+        if self.accept_rate is not None and not (0.0 <= float(self.accept_rate) <= 1.0):
+            raise ValueError(f"accept_rate must be in [0.0, 1.0], got {self.accept_rate!r}")
+        if "async_max_in_flight" in self.runner_config and self.runner_config["async_max_in_flight"] is not None:
+            max_if = int(self.runner_config["async_max_in_flight"])
+            if max_if < 1 or self.async_depth > max_if:
+                raise ValueError(f"async_depth={self.async_depth} exceeds async_max_in_flight={max_if}")
+        if (
+            self.phase == "spec_2graph"
+            and "two_graph_max_in_flight" in self.runner_config
+            and self.runner_config["two_graph_max_in_flight"] is not None
+        ):
+            max_2g = int(self.runner_config["two_graph_max_in_flight"])
+            if max_2g < 1 or self.async_depth > max_2g:
+                raise ValueError(f"async_depth={self.async_depth} exceeds two_graph_max_in_flight={max_2g}")
 
     def tokens_per_step(self) -> int:
         """Tokens *processed* per step across the global batch (denominator for tokens/s)."""
