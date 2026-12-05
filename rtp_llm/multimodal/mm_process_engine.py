@@ -800,9 +800,11 @@ class MMProcessEngine:
         self.server_id = server_id
         self.vit_config = vit_config
         self.is_proxy_mode = is_proxy_mode
-        # The CUDA device this engine's weights live on; handed to the scheduler
+        # The compute device this engine's weights live on; handed to the scheduler
         # so its background thread pins the right device before every forward.
-        self.device = device
+        from rtp_llm.device.device_type import normalize_torch_device
+
+        self.device = normalize_torch_device(device)
         self.contains_pos: bool = (
             model_config.mm_model_config.mm_position_ids_style != 0
         )
@@ -1677,8 +1679,9 @@ class MMProcessEngine:
                 isinstance(e, torch.cuda.OutOfMemoryError)
                 or isinstance(e.__cause__, torch.cuda.OutOfMemoryError)
             ):
-                gc.collect()
-                torch.cuda.empty_cache()
+                if torch.cuda.is_available():
+                    gc.collect()
+                    torch.cuda.empty_cache()
             self._access_logger.log_exception_access(mm_inputs, e, request_id)
             raise
         finally:

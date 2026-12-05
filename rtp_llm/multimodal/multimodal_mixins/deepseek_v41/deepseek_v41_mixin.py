@@ -45,20 +45,24 @@ class DeepSeekV41Mixin(BaseMultiModalMixin):
         config = mm_related_params.config["v41_config"]
         if not isinstance(config, V41Config):
             config = V41Config.from_dict(config)
-        return DeepSeekV41VisionEmbedding(
-            config,
-            max_batch_images=vit_config.embedding_scheduler_args()["max_batch_images"],
-            batch_max_bytes=vit_config.gpu_batch_max_bytes,
-            # Integrated LLM producers do not yet participate in this gate.
-            # Do not reserve otherwise unusable graph memory in that topology.
-            graph_max_entries=(
-                vit_config.gpu_graph_cache_max_entries
-                if vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
-                else 0
-            ),
-            graph_max_bytes=vit_config.gpu_graph_cache_max_bytes,
-            cache_reserved_bytes=vit_config.mm_cache_gpu_max_bytes,
-        )
+        with torch.device("meta"):
+            return DeepSeekV41VisionEmbedding(
+                config,
+                device="meta",
+                max_batch_images=vit_config.embedding_scheduler_args()[
+                    "max_batch_images"
+                ],
+                batch_max_bytes=vit_config.gpu_batch_max_bytes,
+                # Integrated LLM producers do not yet participate in this gate.
+                # Do not reserve otherwise unusable graph memory in that topology.
+                graph_max_entries=(
+                    vit_config.gpu_graph_cache_max_entries
+                    if vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
+                    else 0
+                ),
+                graph_max_bytes=vit_config.gpu_graph_cache_max_bytes,
+                cache_reserved_bytes=vit_config.mm_cache_gpu_max_bytes,
+            )
 
     def _init_multimodal(self):
         self.mm_part = self._get_mm_module(self.mm_related_params, self.vit_config)

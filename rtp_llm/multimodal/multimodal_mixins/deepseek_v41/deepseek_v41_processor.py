@@ -4,6 +4,8 @@ The resize and grid formulas follow HF revision
 2bc89ac599031fa673cab993f1df02fc4a98c673, inference/image_processor.py.
 """
 
+from __future__ import annotations
+
 import base64
 import contextlib
 import hashlib
@@ -20,8 +22,16 @@ from urllib.parse import urlsplit
 import numpy as np
 import requests
 import torch
-from PIL import Image
-from pillow_heif import register_heif_opener
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional for text-only bundles
+    Image = None  # type: ignore[assignment]
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except ImportError:  # pragma: no cover - optional for text-only bundles
+    pass
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from rtp_llm.config.dsv41_config import v41_image_detail_size
@@ -39,7 +49,6 @@ TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
-register_heif_opener()
 _METRIC_TAGS = {"model": "deepseek_v41", "mm_type": "image"}
 _IMAGE_CONNECT_TIMEOUT_S = 3
 _IMAGE_READ_TIMEOUT_S = 20
@@ -307,6 +316,8 @@ def plan_image_grid(width: int, height: int, config: V41ImageProcessorConfig):
 
 
 def preprocess_image(image: Image.Image, config: V41ImageProcessorConfig):
+    if Image is None:
+        raise ImportError("Pillow is required for V4.1 image inputs")
     # Pillow decodes lazily; conversion must be inside the decode timer.
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC, _METRIC_TAGS):
         image = image.convert("RGB")
@@ -316,6 +327,8 @@ def preprocess_image(image: Image.Image, config: V41ImageProcessorConfig):
 def _preprocess_rgb_image(
     image: Image.Image, config: V41ImageProcessorConfig, *, grid=None
 ):
+    if Image is None:
+        raise ImportError("Pillow is required for V4.1 image inputs")
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_RESIZE_RT_US_METRIC, _METRIC_TAGS):
         llm_h, llm_w, best_height, best_width = grid or plan_image_grid(
             image.width, image.height, config
@@ -352,6 +365,8 @@ def _preprocess_rgb_image(
 
 def _rgb_tensor(image: Image.Image) -> torch.Tensor:
     """Decode/convert on CPU and own the RGB bytes before closing the image."""
+    if Image is None:
+        raise ImportError("Pillow is required for V4.1 image inputs")
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC, _METRIC_TAGS):
         return torch.from_numpy(
             np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
@@ -546,6 +561,8 @@ def prepare_vl_inputs_from_token_ids(
                 data = load_image_bytes(record, url_loader=url_loader)
             if max_image_bytes is not None and len(data) > max_image_bytes:
                 raise ValueError("Multimodal file size is too large")
+            if Image is None:
+                raise ImportError("Pillow is required for V4.1 image inputs")
             try:
                 with vit_preprocess_timer(
                     GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC, _METRIC_TAGS

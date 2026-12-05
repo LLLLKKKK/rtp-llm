@@ -287,6 +287,7 @@ class PyAttentionInputs:
     def __copy__(self) -> PyAttentionInputs: ...
 
 class PyCacheStoreInputs:
+    request_id: torch.Tensor
     def __init__(self) -> None: ...
 
 class PyContextParallelParams:
@@ -342,6 +343,7 @@ class PyModelInputs:
     need_all_hidden_states: bool
     need_all_logits: bool
     engram_token_windows: torch.Tensor
+    engram_token_windows_host: torch.Tensor | None
     expert_token_counts: torch.Tensor | None
     input_ids_host: torch.Tensor | None
     text_tokens_mask_host: torch.Tensor | None
@@ -424,9 +426,27 @@ class PyModelInputs:
     def multimodal_inputs(self, arg0: PyMultimodalInputs) -> None: ...
 
     @property
+    def compute_lm_head(self) -> bool:
+        """
+        Whether the Python model should compute lm_head logits on device
+        """
+
+    @compute_lm_head.setter
+    def compute_lm_head(self, arg0: bool) -> None: ...
+
+    @property
     def pp_intermediates(self) -> dict[str, torch.Tensor]: ...
     @pp_intermediates.setter
     def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
+
+    @property
+    def return_sampled_tokens(self) -> bool:
+        """
+        Whether the caller accepts device-sampled token IDs in PyModelOutputs
+        """
+
+    @return_sampled_tokens.setter
+    def return_sampled_tokens(self, arg0: bool) -> None: ...
 
 class PyModelOutputs:
     @typing.overload
@@ -485,6 +505,15 @@ class PyModelOutputs:
     @capture_error.setter
     def capture_error(self, arg0: str | None) -> None: ...
     @property
+    def logits(self) -> torch.Tensor | None:
+        """
+        Optional device-computed logits tensor
+        """
+
+    @logits.setter
+    def logits(self, arg0: torch.Tensor | None) -> None: ...
+
+    @property
     def mtp_target_hidden_states(self) -> torch.Tensor | None:
         """
         Optional target features consumed by speculative decoding
@@ -504,6 +533,24 @@ class PyModelOutputs:
 
     @dspark_confidence_hidden_logits.setter
     def dspark_confidence_hidden_logits(self, arg0: torch.Tensor | None) -> None: ...
+
+    @property
+    def sampled_probs(self) -> torch.Tensor | None:
+        """
+        Optional device-sampled probabilities tensor
+        """
+
+    @sampled_probs.setter
+    def sampled_probs(self, arg0: torch.Tensor | None) -> None: ...
+
+    @property
+    def sampled_tokens(self) -> torch.Tensor | None:
+        """
+        Optional device-sampled token IDs tensor
+        """
+
+    @sampled_tokens.setter
+    def sampled_tokens(self, arg0: torch.Tensor | None) -> None: ...
 
 class PyMultimodalInputs:
     mm_features_spans: torch.Tensor

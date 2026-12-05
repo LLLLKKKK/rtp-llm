@@ -9,10 +9,6 @@ from collections.abc import Mapping
 
 from rtp_llm.config.dsv41_config import V41Config
 from rtp_llm.multimodal.greennet_hook import greennet_enabled
-from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
-    V41ImageProcessorConfig,
-    prepare_vl_inputs_from_token_ids,
-)
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.openai.api_datatype import (
     DeltaMessage,
@@ -84,6 +80,18 @@ def _image_records_to_urls(prompt_tokens, images, image_token_id):
     return urls
 
 
+def _load_v41_processor():
+    try:
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
+            V41ImageProcessorConfig,
+            prepare_vl_inputs_from_token_ids,
+        )
+
+        return V41ImageProcessorConfig, prepare_vl_inputs_from_token_ids
+    except (ImportError, NameError, RuntimeError):
+        return None, None
+
+
 class V41StreamStatus(StreamStatus):
     def __init__(self, request, options):
         super().__init__(request)
@@ -104,6 +112,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     # Main transports canonical image spans through its typed V4.1 channel.
     # Keep request-owned preprocessing off the frontend event loop.
     render_chat_in_thread = True
+    image_processor_config = None
 
     def __init__(self, tokenizer, *args, **kwargs):
         super().__init__(tokenizer, *args, **kwargs)
@@ -125,7 +134,10 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         spec.loader.exec_module(module)
         config = V41Config.from_path(ckpt_path)
         self.image_token_id = config.image_token_id
-        self.image_processor_config = V41ImageProcessorConfig.from_model_config(config)
+        cfg_cls, _ = _load_v41_processor()
+        self.image_processor_config = (
+            cfg_cls.from_model_config(config) if cfg_cls is not None else None
+        )
         return module
 
     def _create_detector(self, request):
@@ -157,9 +169,17 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             else ThinkingMode.DISABLED
         )
 
+    def _default_thinking(self) -> bool:
+        from rtp_llm.config.generate_config import (
+            ThinkingMode,
+            thinking_mode_from_value,
+        )
+
+        return thinking_mode_from_value(self.think_mode) == ThinkingMode.ENABLED
+
     def in_think_mode(self, request):
         try:
-            return resolve_thinking(self._request_dict(request), self.think_mode)[0]
+            return resolve_thinking(self._request_dict(request), self._default_thinking())[0]
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS, str(error)
@@ -168,7 +188,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _recipe_request(self, request):
         try:
             return convert_request(
-                self._request_dict(request), default_thinking=self.think_mode
+                self._request_dict(request), default_thinking=self._default_thinking()
             )
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
@@ -183,9 +203,17 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         return self._encode_request(request)[0].text
 
     def prepare_v41_inputs(self, request, *, url_loader=None, output_budget=None):
+        """Prepare request-owned canonical IDs, masks, images and content hashes.
+
+        The backend must transport this metadata through its typed V4.1 input
+        contract. It must not discard it via the generic RenderedInputs path.
+        """
+        _, prepare_vl_inputs = _load_v41_processor()
+        if prepare_vl_inputs is None or self.image_processor_config is None:
+            raise ImportError("V4.1 multimodal processor dependencies are unavailable")
         prompt, media = self._encode_request(request)
         try:
-            return prepare_vl_inputs_from_token_ids(
+            return prepare_vl_inputs(
                 self.prompt_tokenizer.encode(prompt),
                 media["images"],
                 self.image_processor_config,
@@ -199,6 +227,16 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             ) from error
 
     def render_chat(self, request):
+        if self.image_processor_config is None:
+            prompt, media = self._encode_request(request)
+            if media["images"]:
+                raise ImportError(
+                    "V4.1 multimodal processor dependencies are unavailable"
+                )
+            return RenderedInputs(
+                input_ids=list(self.prompt_tokenizer.encode(prompt)),
+                rendered_prompt=prompt.text,
+            )
         prepared = self.prepare_v41_inputs(request)
         return RenderedInputs(
             input_ids=list(prepared.token_ids),

@@ -72,6 +72,19 @@ _PPU_LOCK_SKIPPED = [
     "xgrammar",
 ]
 
+# Names with no wheel in the CPU lock (GPU/ROCm/accelerator-only deps).
+# requirement() resolves them to an empty library on CPU builds.
+_CPU_LOCK_SKIPPED = [
+    "aiter",
+    "amdsmi",
+    "fast-safetensors",
+    "fastsafetensors",
+    "pyrsmi",
+    "triton",
+    "triton-kernels",
+    "xgrammar",
+]
+
 def requirement(names):
     for name in names:
         if name in ("quack-kernels", "flash-attn-4"):
@@ -102,6 +115,7 @@ def requirement(names):
             cuda13_x86_deps.append(requirement_gpu_cuda13("nvidia-cutlass-dsl-libs-cu13"))
             cuda13_arm_deps.append(requirement_cuda13_arm("nvidia-cutlass-dsl-libs-cu13"))
         ppu_deps = [] if name in _PPU_LOCK_SKIPPED else [requirement_ppu(name)]
+        cpu_deps = [] if name in _CPU_LOCK_SKIPPED else [requirement_cpu(name)]
         if name in _DSV4_PLATFORM_ONLY:
             native.py_library(
                 name = name,
@@ -125,7 +139,7 @@ def requirement(names):
                 "@rtp_llm//:using_rocm": [requirement_gpu_rocm("amd-aiter" if name == "aiter" else name)],
                 "@rtp_llm//:using_arm": [requirement_arm(name)],
                 "@rtp_llm//:using_ppu": ppu_deps,
-                "//conditions:default": [requirement_cpu(name)],
+                "//conditions:default": cpu_deps,
             }),
             visibility = ["//visibility:public"],
         )
@@ -291,7 +305,9 @@ def whl_deps():
             "fast-safetensors==0.7.3+torch2.1.2.rocm",
             "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
         ],
-        "//conditions:default": ["torch==2.1.2"],
+        "@rtp_llm//:using_arm": ["torch==2.1.2"],
+        "@rtp_llm//:using_cpu": ["torch==2.11.0+cpu"],
+        "//conditions:default": ["torch==2.11.0+cpu"],
     })
 
 def ml_pin_reqs():
@@ -395,9 +411,9 @@ def torch_deps():
             "@torch_2.9_py310_cuda-aarch64//:torch_libs",
         ],
         "//conditions:default": [
-            "@torch_2.1_py310_cpu//:torch_api",
-            "@torch_2.1_py310_cpu//:torch",
-            "@torch_2.1_py310_cpu//:torch_libs",
+            "@torch_2.11_py310_cpu//:torch_api",
+            "@torch_2.11_py310_cpu//:torch",
+            "@torch_2.11_py310_cpu//:torch_libs",
         ],
     })
     return deps

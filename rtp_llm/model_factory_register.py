@@ -2,8 +2,9 @@ import logging
 import os
 import sys
 import threading
-from typing import Any, Dict, Iterable, List, Optional, Type
+from typing import Any, Dict, Iterable, List, Optional, Set, Type
 
+from rtp_llm.utils.backend_registry import run_backend_registrations
 from rtp_llm.utils.import_util import (
     LazyModuleRegistry,
     import_optional_internal_source_entrypoint,
@@ -58,6 +59,48 @@ def register_hf_architecture(name: str, model_type: str):
 
 
 _hf_repo_2_ft = {}
+_model_family_aliases: Dict[str, str] = {}
+_host_multi_rank_models: Set[str] = set()
+
+
+def register_host_multi_rank_model(model_type: str) -> None:
+    """Declare a CPU/host model_type that spawns multi-rank workers without CUDA."""
+    with _model_registry_lock:
+        _host_multi_rank_models.add(model_type)
+
+
+def supports_host_multi_rank(model_type: Optional[str]) -> bool:
+    """Return whether ``model_type`` should use multi-rank spawn without CUDA."""
+    if not model_type:
+        return False
+    _load_internal_lazy_models()
+    with _model_registry_lock:
+        return model_type in _host_multi_rank_models
+
+
+def register_model_family_alias(alias: str, canonical_model_type: str) -> None:
+    """Map a backend-specific model_type to its canonical model family key."""
+    with _model_registry_lock:
+        existing = _model_family_aliases[alias] if alias in _model_family_aliases else None
+        if existing is not None and existing != canonical_model_type:
+            raise Exception(
+                f"try register model alias {alias} -> {canonical_model_type}, "
+                f"conflicts with {existing}!"
+            )
+        _model_family_aliases[alias] = canonical_model_type
+
+
+def resolve_model_family(model_type: Optional[str]) -> Optional[str]:
+    """Return canonical family name for ``model_type`` (or ``model_type`` itself)."""
+    if not model_type:
+        return model_type
+    _load_internal_lazy_models()
+    with _model_registry_lock:
+        return (
+            _model_family_aliases[model_type]
+            if model_type in _model_family_aliases
+            else model_type
+        )
 
 
 def register_hf_repo(name: str, model_type: str):
@@ -104,6 +147,7 @@ def get_lazy_model_module_path(model_type: Optional[str]) -> Optional[str]:
 
 def _load_internal_lazy_models() -> None:
     global _internal_lazy_models_registered
+    run_backend_registrations("lazy_models")
     with _model_registry_lock:
         if _internal_lazy_models_registered:
             return
@@ -375,34 +419,46 @@ class ModelDict:
     @staticmethod
     def get_ft_model_type_by_hf_repo(repo: str) -> Optional[str]:
         global _hf_repo_2_ft
-        model_type = _hf_repo_2_ft.get(repo, None)
+        model_type = _hf_repo_2_ft[repo] if repo in _hf_repo_2_ft else None
         if model_type is None:
             _load_internal_legacy_models()
-            model_type = _hf_repo_2_ft.get(repo, None)
+            model_type = _hf_repo_2_ft[repo] if repo in _hf_repo_2_ft else None
         logging.debug("get hf_repo model type: %s, %s", repo, model_type)
         return model_type
 
     @staticmethod
     def get_ft_model_type_by_hf_architectures(architecture):
         global _hf_architecture_2_ft
-        model_type = _hf_architecture_2_ft.get(architecture, None)
+        model_type = (
+            _hf_architecture_2_ft[architecture]
+            if architecture in _hf_architecture_2_ft
+            else None
+        )
         if model_type is None:
             _load_internal_legacy_models()
-            model_type = _hf_architecture_2_ft.get(architecture, None)
+            model_type = (
+                _hf_architecture_2_ft[architecture]
+                if architecture in _hf_architecture_2_ft
+                else None
+            )
         logging.debug("get architectur model type: %s, %s", architecture, model_type)
         return model_type
 
     @staticmethod
     def get_ft_model_type_by_config(config: Dict[str, Any]) -> Optional[str]:
-        if config.get("architectures", []):
+        if "architectures" in config and config["architectures"]:
             # hack for ChatGLMModel: chatglm and chatglm2 use same architecture
-            architecture = config.get("architectures")[0]
+            architecture = config["architectures"][0]
             if architecture in ["ChatGLMModel", "ChatGLMForConditionalGeneration"]:
-                _name_or_path = config.get("_name_or_path", "")
-                if (
-                    not config.get("multi_query_attention", False)
-                    or "chatglm-6b" in _name_or_path
-                ):
+                _name_or_path = (
+                    config["_name_or_path"] if "_name_or_path" in config else ""
+                )
+                multi_query = (
+                    config["multi_query_attention"]
+                    if "multi_query_attention" in config
+                    else False
+                )
+                if not multi_query or "chatglm-6b" in _name_or_path:
                     return "chatglm"
                 elif "chatglm3" in _name_or_path:
                     return "chatglm3"
@@ -413,19 +469,20 @@ class ModelDict:
                 else:
                     return "chatglm2"
             if architecture == "QWenLMHeadModel":
-                if config.get("visual"):
-                    if config["visual"].get("layers"):
+                if "visual" in config and config["visual"]:
+                    visual = config["visual"]
+                    if "layers" in visual and visual["layers"]:
                         return "qwen_vl"
                     else:
                         return "qwen_vl_1b8"
             if architecture == "BaichuanForCausalLM":
-                vocab_size = config.get("vocab_size", 64000)
+                vocab_size = config["vocab_size"] if "vocab_size" in config else 64000
                 if vocab_size == 125696:
                     return "baichuan2"
                 else:
                     return "baichuan"
             if architecture == "GPTNeoXForCausalLM":
-                vocab_size = config.get("vocab_size", 50432)
+                vocab_size = config["vocab_size"] if "vocab_size" in config else 50432
                 if vocab_size == 250752:
                     return "gpt_neox_13b"
                 else:

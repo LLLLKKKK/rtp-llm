@@ -14,6 +14,18 @@ exports_files([
     "ops/librtp_compute_ops/__init__.pyi",
 ])
 
+exports_files(
+    [
+        "model_factory_register.py",
+        "utils/backend_registry.py",
+        "utils/import_util.py",
+        "openai/reasoning_effort.py",
+        "frontend/tokenizer_factory/tokenizer_factory_register.py",
+        "multimodal/multimodal_mixin_register.py",
+    ],
+    visibility = ["//rtp_llm/tpu:__subpackages__"],
+)
+
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 # make different torch for different device when in compiling
 load("//bazel:defs.bzl", "upload_pkg", "copy_target_to", "upload_wheel", "rename_wheel", "rename_wheel_aarch64")
@@ -362,6 +374,12 @@ py_library(
         ":multimodal",
     ] + select({
         "@//:using_ppu": ["//rtp_llm/models_py:ppu_entrypoint"],
+        "//conditions:default": [],
+    }) + select({
+        # Native TPU engine face: a zero-dependency pure-source py_library
+        # (engine/pd/protocol), wired into the CPU/TPU build lane where the
+        # TPU engine actually builds and runs (PPU entrypoint precedent).
+        "@//:using_cpu": ["//rtp_llm/tpu:engine"],
         "//conditions:default": [],
     }) + select({
         # cuda13 locks ship deep-gemm and deep-ep.
