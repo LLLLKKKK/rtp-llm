@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple, Optional, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import gdn_kda, gqa_rpa
-from rtp_llm.tpu.worker.modules.base import linear as lin_mod, norms, ple as ple_mod, rope as rope_mod
+from rtp_llm.tpu.worker.modules.base import fp8_ag, linear as lin_mod, norms, ple as ple_mod, rope as rope_mod
 from rtp_llm.tpu.worker.runtime import spmd_mesh
 
 from . import pool_sharding, qsa_paged_attn, tp_dense_sharding
@@ -127,9 +127,11 @@ def _build_cp_meta(
 
 def _qsa_project_tp_sp(
     jax: Any, jnp: Any, lax: Any, cfg: Any, w: QsaLayerWeights, mixed_loc: Any, *,
-    tp_axis: str, tp_size: int, fp8_q: Any = None,
+    tp_axis: str, tp_size: int, fp8_q: Any = None, ag_payload: str = "bf16", tp_overlap_chunks: int = 1,
 ) -> Tuple[Any, Any, Any, Any, Any, Any, Any]:
     """Megatron-SP TP QSA projection returning full ``t_pad`` K/V/raw + head-sharded Q/gate."""
+    if ag_payload != "bf16" or int(tp_overlap_chunks) > 1:
+        return fp8_ag.qsa_project_tp_sp_fast(jax, jnp, lax, cfg, w, mixed_loc, tp_axis=tp_axis, tp_size=tp_size, fp8_q=fp8_q, ag_payload=ag_payload, tp_overlap_chunks=tp_overlap_chunks)
     is_tpu = str(jax.default_backend()) == "tpu"
     ht, kvh, d = int(cfg.num_attention_heads), int(cfg.num_key_value_heads), int(cfg.head_dim)
     ni, di = int(cfg.indexer_n_heads), int(cfg.indexer_head_dim)
@@ -278,6 +280,7 @@ def qsa_spmd_paged_forward(
     pool_rk: Any, slot_meta: pool_sharding.ShardedSlotMeta, nb_pad: int,
     fp8_q: Any = None, fp8_o: Any = None, cp_meta: Optional[QsaCpMeta] = None,
     ring_tap_tok: Optional[int] = None, n_seq_i32: Any = None,
+    ag_payload: str = "bf16", tp_overlap_chunks: int = 1,
 ) -> Tuple[Any, ...]:
     """Zero-recompile QSA prefill: update sharded paged pools first, then run ``qsa_paged_attn_forward``."""
     is_tp_sp = int(tp_size) > 1 and int(cp_size) <= 1 and tp_axis is not None
@@ -287,6 +290,7 @@ def qsa_spmd_paged_forward(
         tp_s = int(tp_size)
         dt, qi, qa, gt, kn, vn, rn = _qsa_project_tp_sp(
             jax, jnp, lax, cfg, w, mixed, tp_axis=tp_axis, tp_size=tp_s, fp8_q=fp8_q,
+            ag_payload=ag_payload, tp_overlap_chunks=tp_overlap_chunks,
         )
         ca, sna = _mrope_cos_sin(jnp, rope_pos_all if rope_pos_all is not None else pos_all, cfg, is_3d=_is_3d_rope(rope_pos_all))
         qir, qr, k_all = rope_mod.apply_partial_rope(qi, ca, sna, jnp=jnp), rope_mod.apply_partial_rope(qa, ca, sna, jnp=jnp), rope_mod.apply_partial_rope(kn, ca, sna, jnp=jnp)
@@ -305,9 +309,7 @@ def qsa_spmd_paged_forward(
             cl, snl = _mrope_cos_sin(jnp, rope_pos_l if rope_pos_l is not None else pos_l, cfg, is_3d=_is_3d_rope(rope_pos_l))
         qir, qr, krl = rope_mod.apply_partial_rope(qi, cl, snl, jnp=jnp), rope_mod.apply_partial_rope(qa, cl, snl, jnp=jnp), rope_mod.apply_partial_rope(kn, cl, snl, jnp=jnp)
         if cp_s > 1 and cp_axis is not None:
-            k_all = lax.all_gather(krl, cp_axis, axis=0, tiled=True)
-            v_all = lax.all_gather(vn, cp_axis, axis=0, tiled=True)
-            raw_all = lax.all_gather(rn, cp_axis, axis=0, tiled=True)
+            k_all, v_all, raw_all = fp8_ag.cp_ag_qsa_kv(jnp, lax, krl, vn, rn, cp_axis, ag_payload)
             ring_ax, ring_sz = cp_axis, cp_s
         else:
             k_all, v_all, raw_all = krl, vn, rn
@@ -334,8 +336,7 @@ def qsa_spmd_paged_forward(
     oin = ao.astype(dt).reshape(t_attn, ht_loc * d) * norms.sigmoid(gt, jnp=jnp).astype(dt)
     o_proj_w = w.o_proj
     if is_tp_sp:
-        o_part = lin_mod.fp8_dense_dot(oin, o_proj_w, fp8_o_dot, lax=lax, jnp=jnp)
-        out = tp_dense_sharding.tp_row_reduce_scatter(lax, o_part, tp_axis, int(tp_size), scatter_dimension=0).astype(jnp.float32)
+        out = fp8_ag.tp_row_proj_rs(jax, jnp, lax, oin, o_proj_w, fp8_o_dot, tp_axis, int(tp_size), overlap_chunks=tp_overlap_chunks, out_dtype=jnp.float32)
     else:
         out = lin_mod.fp8_dense_dot(oin, o_proj_w, fp8_o_dot, lax=lax, jnp=jnp).astype(jnp.float32)
     if ring_tap_tok is None:
@@ -616,6 +617,7 @@ def gdn_spmd_forward_with_taps(
     tap_stride_chunks: Optional[int] = None,
     tap_token_stride: Optional[int] = None,
     sharded_taps: bool = False, s_max: int = 1, n_seq_i32: Any = None,
+    ag_payload: str = "bf16", tp_overlap_chunks: int = 1,
 ) -> Tuple[Any, Any, Any, Any, Any]:
     nk, nv = int(cfg.linear_num_key_heads), int(cfg.linear_num_value_heads)
     dk, dv, ker = int(cfg.linear_key_head_dim), int(cfg.linear_value_head_dim), int(cfg.linear_conv_kernel_dim)
@@ -799,14 +801,12 @@ def gdn_spmd_forward_with_taps(
         ao = lin_mod.fp8_dense_dot(gn.astype(dt).reshape(tl, vd), w.out_proj, fp8_o if is_tpu else None, lax=lax, jnp=jnp)
         return ao, gc, rec, taps, conv_taps
 
-    m_all = tp_dense_sharding.tp_sp_allgather(lax, jnp.asarray(mixed, dt), "tp", tp_sz)
-    t_pad = int(m_all.shape[0])
+    fz, ba = fp8_ag.gdn_tp_sp_in_proj(jax, jnp, lax, mixed, dt, w, fp8_qz, is_tpu, tp_sz, ag_payload, tp_overlap_chunks)
+    t_pad = int(fz.shape[0])
     ds, skq = lax.dynamic_slice, ((nk >= tp_sz) and (nk % tp_sz == 0))
     nvl, nkl = nv // tp_sz, (nk // tp_sz) if skq else (nv // tp_sz)
     qc_, vc_, sw = nkl * dk, nvl * dv, max(0, ker - 1)
-    fz = lin_mod.fp8_dense_dot(m_all, w.in_proj_qkvz, fp8_qz if is_tpu else None, lax=lax, jnp=jnp)
     qkv_l, zh = fz[:, : 2 * qc_ + vc_], fz[:, 2 * qc_ + vc_ :].reshape(t_pad, nvl, dv)
-    ba = lin_mod.bf16_dot(m_all, w.in_proj_ba, lax=lax, jnp=jnp)
     bh, ah = ba[:, :nvl], ba[:, nvl:]
     cwq, cwk, cwv = cw[:kd].reshape(nk, dk, ker), cw[kd : 2 * kd].reshape(nk, dk, ker), cw[2 * kd :].reshape(nv, dv, ker)
     if not skq:
@@ -836,8 +836,7 @@ def gdn_spmd_forward_with_taps(
     )
     cl, rl = g_res[0], g_res[1]
     nh = norms.gated_rms_norm(cl, zh, nw, gate_type=cfg.output_gate_type, out_dtype=jnp.float32, jnp=jnp, lax=lax)
-    ao_part = lin_mod.fp8_dense_dot(nh.astype(dt).reshape(t_pad, vc_), w.out_proj, fp8_o if is_tpu else None, lax=lax, jnp=jnp)
-    ao = tp_dense_sharding.tp_row_reduce_scatter(lax, ao_part, "tp", tp_sz, scatter_dimension=0).astype(jnp.float32)
+    ao = fp8_ag.tp_row_proj_rs(jax, jnp, lax, nh.astype(dt).reshape(t_pad, vc_), w.out_proj, fp8_o if is_tpu else None, "tp", tp_sz, overlap_chunks=tp_overlap_chunks, out_dtype=jnp.float32)
     cq, ck, cv = sc_[:qc_].reshape(nkl, dk, sw), sc_[qc_ : 2 * qc_].reshape(nkl, dk, sw), sc_[2 * qc_ :].reshape(nvl, dv, sw)
     cq, ck, cv, rl = (lax.all_gather(x, "tp", axis=0, tiled=True) for x in (cq, ck, cv, rl))
     if not skq:

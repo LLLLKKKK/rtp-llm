@@ -2,10 +2,10 @@
 """Paged QSA sparse attention with native FP8 StreamIndex Top-K and Ring-Q Pallas FlashAttention."""
 from __future__ import annotations
 
-import os
 from typing import Any, List, NamedTuple, Optional, Tuple
 
 from rtp_llm.tpu.worker.models.qwen35.cp_paged_attn import _align_to, _cdiv, _pad_leading
+from rtp_llm.tpu.worker.modules.attention import qsa_gather, qsa_pallas_v2
 
 _NEG = -1e9
 _ATOL_TOPK = -1e8
@@ -26,6 +26,9 @@ class QsaPagedAttnConfig(NamedTuple):
     p_max: int                          # align_to(ceil(max_model_len / pt), 16)
     sm_scale: float                     # d ** -0.5
     p_buckets: Optional[Tuple[int, ...]] = None
+    gather_max_pages: int = 64
+    qsa_kernel: str = "v1"
+    cp_attn_overlap: bool = False
 
 
 def quantize_indexer_blocks_fp8(jnp: Any, lax: Any, blk_bf16_or_f32: Any) -> Tuple[Any, Any]:
@@ -608,14 +611,8 @@ def _merge_attn_states(jnp: Any, acc_o: Any, acc_lse: Any, new_o: Any, new_lse: 
 
 
 def _resolve_p_cands(cfg: QsaPagedAttnConfig, p_max: int, pb: int) -> List[int]:
-    raw_env = os.environ.get("RTP_TPU_QSA_P_BUCKETS", "").strip()
     if cfg.p_buckets is not None:
         raw: Tuple[int, ...] = tuple(int(b) for b in cfg.p_buckets)
-    elif raw_env:
-        if raw_env.lower() in ("0", "off", "none", "false"):
-            raw = ()
-        else:
-            raw = tuple(int(tok.strip()) for tok in raw_env.split(",") if tok.strip())
     elif p_max >= 512:
         raw = (64, 256, 1024)
     elif p_max >= 256:
@@ -671,6 +668,14 @@ def qsa_paged_attn_forward(
     ) -> Tuple[Any, Any]:
         kv_h0 = kv_h0_fn(o_rk)
         if use_pallas:
+            if cfg.qsa_kernel == "v2":
+                return qsa_pallas_v2.paged_sparse_attn_v2(
+                    jax, jnp, lax, cfg, q_c, s_c, p_c, sq_c, v_c, k_arg, v_arg, pt_arg, kvl_arg,
+                    rk_arg, kv_h0, blocks_per_rank=bpr_arg, kvh_loc=kvh_loc, rep_loc=rep_loc,
+                    interpret=(not is_tpu),
+                )
+            if cfg.qsa_kernel != "v1":
+                raise ValueError(f"Unknown qsa_kernel={cfg.qsa_kernel!r}; expected 'v1' or 'v2'")
             return _paged_sparse_attn_pallas(
                 jax, jnp, lax, cfg, q_c, s_c, p_c, sq_c, v_c, k_arg, v_arg, pt_arg, kvl_arg,
                 rk_arg, kv_h0, blocks_per_rank=bpr_arg, kvh_loc=kvh_loc, rep_loc=rep_loc,
@@ -693,26 +698,39 @@ def qsa_paged_attn_forward(
             return jnp.where(val_b[:, None, None], ao, jnp.float32(0.0)).astype(jnp.float32)
 
         n_sub = s_eff * p_eff
-        n_live_sub = (kvl_sub.astype(jnp.int32) + jnp.int32(pt - 1)) // jnp.int32(pt)
-        rank_start = rk * jnp.int32(blocks_per_rank)
-        rank_end = rank_start + jnp.int32(blocks_per_rank)
-        if n_sub <= 64:
-            pt_1d = pt_sub.reshape(-1).astype(jnp.int32)
-            live_1d = jnp.tile(jnp.arange(p_eff, dtype=jnp.int32), s_eff) < jnp.repeat(n_live_sub, p_eff)
-            valid_pg = live_1d & (pt_1d >= jnp.int32(0)) & (pt_1d < jnp.int32(r_size * int(blocks_per_rank)))
-            is_mine = valid_pg & (pt_1d >= rank_start) & (pt_1d < rank_end)
-            loc_slot = jnp.where(is_mine, pt_1d - rank_start, jnp.int32(0))
-            k_sub = lax.psum(jnp.where(is_mine[:, None, None, None], qk_p[loc_slot], jnp.zeros((), qk_p.dtype)), r_axis)
-            v_sub = lax.psum(jnp.where(is_mine[:, None, None, None], qv_p[loc_slot], jnp.zeros((), qv_p.dtype)), r_axis)
-            pt_map = jnp.where(valid_pg, jnp.arange(n_sub, dtype=jnp.int32), jnp.int32(-1)).reshape(s_eff, p_eff)
-            ao, _ = lax.cond(
-                jnp.any(val_b),
-                lambda _: _attend_local(q_rot.astype(jnp.bfloat16), sel, pos_i32, seq_i32, val_b, rk, pt_map, kvl_sub, k_sub, v_sub, n_sub, jnp.int32(0)),
-                lambda _: (init_o, init_lse),
-                None,
+        comm_mode = qsa_gather.choose_attn_comm(
+            t_loc, ht_loc, d, int(cfg.indexer_block_topk), n_sub, pt, kvh, r_size, int(cfg.gather_max_pages),
+        )
+        if comm_mode == "gather":
+            def _run_gather(_: Any) -> Tuple[Any, Any]:
+                if bool(cfg.cp_attn_overlap):
+                    return qsa_gather.pipelined_cp_gather_attend(
+                        jnp, lax, _attend_local, _merge_attn_states,
+                        q_rot.astype(jnp.bfloat16), sel, pos_i32, seq_i32, val_b, qk_p, qv_p, pt_sub, kvl_sub,
+                        rank=rk, blocks_per_rank=blocks_per_rank, ring_axis=r_axis, ring_size=r_size, pt=pt,
+                        init_o=init_o, init_lse=init_lse,
+                    )
+                k_sub, v_sub, pt_map = qsa_gather.gather_pages_psum(
+                    jnp, lax, qk_p, qv_p, pt_sub, kvl_sub,
+                    rank=rk, blocks_per_rank=blocks_per_rank, ring_axis=r_axis, ring_size=r_size, pt=pt,
+                )
+                return _attend_local(q_rot.astype(jnp.bfloat16), sel, pos_i32, seq_i32, val_b, rk, pt_map, kvl_sub, k_sub, v_sub, n_sub, jnp.int32(0))
+
+            ao, _ = _run_gather(None)
+            return jnp.where(val_b[:, None, None], ao, jnp.float32(0.0)).astype(jnp.float32)
+
+        if bool(cfg.cp_attn_overlap):
+            ao, _ = qsa_gather.pipelined_cp_ring_attend(
+                jnp, lax, _attend_local, _merge_attn_states,
+                q_rot.astype(jnp.bfloat16), sel, pos_i32, seq_i32, val_b, qk_p, qv_p, pt_sub, kvl_sub,
+                rank=rk, blocks_per_rank=blocks_per_rank, ring_axis=r_axis, ring_size=r_size, pt=pt,
+                init_o=init_o, init_lse=init_lse,
             )
             return jnp.where(val_b[:, None, None], ao, jnp.float32(0.0)).astype(jnp.float32)
 
+        n_live_sub = (kvl_sub.astype(jnp.int32) + jnp.int32(pt - 1)) // jnp.int32(pt)
+        rank_start = rk * jnp.int32(blocks_per_rank)
+        rank_end = rank_start + jnp.int32(blocks_per_rank)
         p_ar = jnp.arange(p_eff, dtype=jnp.int32)[None, :]
         live_pg_per_seq = jnp.any((pt_sub >= rank_start) & (pt_sub < rank_end) & (p_ar < n_live_sub[:, None]), axis=1)
         perm = [(i, (i + 1) % r_size) for i in range(r_size)]

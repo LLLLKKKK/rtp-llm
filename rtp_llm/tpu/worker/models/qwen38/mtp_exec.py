@@ -7,13 +7,13 @@ import threading
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.core.fixed_block_table import FixedBlockTableSSOT, PoolSSOTSpec
-from rtp_llm.tpu.worker.modules.base import linear as lin_mod, multimodal, norms, sampling as mod_sampling
+from rtp_llm.tpu.worker.modules.base import linear as lin_mod, multimodal, norms, sampling as mod_sampling, sharded_head
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
 from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
 from rtp_llm.tpu.worker.runtime import aot_compile, batch_meta, layer_compile, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.weights import ple_device, quant_bind, safetensors_io as stio, spec_bind
 
-from . import batch_types as qbt, config as qcfg, mtp_bridge, pools_store, qsa_ops, warmup_plan, weight_patterns as qwp, weights_pools as qwl
+from . import batch_types as qbt, config as qcfg, decode_opts, mtp_bridge, pools_store, qsa_ops, warmup_plan, weight_patterns as qwp, weights_pools as qwl
 
 __all__ = [
     "DeviceQsaPools", "MTP_SEGMENT_JIT_CONFIG_KEY", "MtpDeviceError", "MtpHcWeights",
@@ -124,6 +124,7 @@ def _mtp_step_core(
     ids: Any, pos: Any, kvl: Any, qlen: Any, pages2: Any, slots: Any, freeze: Any, pad_page: int,
     multi: Any, topk_buf: Any, pools: Sequence[Any], *, bucket: int, q: int, pps: int, gmm_fn: Any,
     ep_axis: str, ep_size: int, mm_embeds: Any = None, mm_mask: Any = None, return_writes: bool = False,
+    kv_span_cap: Optional[int] = None,
 ) -> Tuple[Any, ...]:
     b, qq, pp = int(bucket), int(q), int(pps)
     h_n, kvh, d, di, hidden, hc = int(cfg.num_attention_heads), int(cfg.num_key_value_heads), int(cfg.head_dim), int(cfg.indexer_head_dim), int(cfg.hidden_size), int(cfg.hc_count)
@@ -145,23 +146,40 @@ def _mtp_step_core(
     w_k, w_v, w_r = k_n.astype(pools[0].dtype), v_n.astype(pools[1].dtype), r_n.astype(pools[3].dtype)
     p_k, p_v = pools[0].reshape(-1, kvh, d).at[tok].set(w_k), pools[1].reshape(-1, kvh, d).at[tok].set(w_v)
     p_b, p_r, p_ring = pools[2].reshape(-1, di), pools[3].reshape(-1, di).at[tok].set(w_r), pools[4]
-    outs, tk_rows, w_brs, w_bvs, w_rings = [], [], [], [], []
-    for s in range(b):
-        lo, hi = s * qq, (s + 1) * qq
-        o_s, tk_s, br_s, bv_s, p_b, p_ring, rv_s = mtp_bridge.mtp_seq_attn_chunked(
-            lax, jnp, cfg, qw, q_idx[lo:hi], q_attn[lo:hi], gate[lo:hi], pos[lo:hi], kvl[s], qlen[s], pages2[s],
-            p_k, p_v, p_b, p_r, topk_buf[lo:hi], freeze, pad_page,
+    if b <= 1:
+        o_s, tk_s, wb_r, wb_v, p_b, p_ring, rv_s = mtp_bridge.mtp_seq_attn_chunked(
+            lax, jnp, cfg, qw, q_idx, q_attn, gate, pos, kvl[0], qlen[0], pages2[0],
+            p_k, p_v, p_b, p_r, topk_buf, freeze, pad_page,
             qq=qq, pp=pp, pt=pt, pb=pb, c=c, k_top=k_top, h_n=h_n, kvh=kvh, d=d, di=di,
-            neg_val=_NEG, atol_val=_ATOL, p_ring=p_ring, sl=slots[s],
+            neg_val=_NEG, atol_val=_ATOL, p_ring=p_ring, sl=slots[0], kv_span_cap=kv_span_cap,
         )
-        outs.append(o_s)
-        tk_rows.append(tk_s)
-        w_brs.append(br_s)
-        w_bvs.append(bv_s)
-        w_rings.append(rv_s)
+        attn_cat, tk_cat, w_rv = o_s, tk_s, rv_s[None, :]
+    else:
+        def _seq_attn(qi_1: Any, qa_1: Any, gt_1: Any, po_1: Any, kv_1: Any, ql_1: Any, pg_1: Any, tk_1: Any, sl_1: Any) -> Tuple[Any, ...]:
+            return mtp_bridge.mtp_seq_attn_chunked(
+                lax, jnp, cfg, qw, qi_1, qa_1, gt_1, po_1, kv_1, ql_1, pg_1,
+                p_k, p_v, p_b, p_r, tk_1, freeze, pad_page,
+                qq=qq, pp=pp, pt=pt, pb=pb, c=c, k_top=k_top, h_n=h_n, kvh=kvh, d=d, di=di,
+                neg_val=_NEG, atol_val=_ATOL, p_ring=p_ring, sl=sl_1, kv_span_cap=kv_span_cap, return_pools=False,
+            )
+
+        outs_v, tks_v, brs_v, bvs_v, w_rv = jax.vmap(_seq_attn)(
+            q_idx.reshape(b, qq, int(q_idx.shape[1]), di),
+            q_attn.reshape(b, qq, int(q_attn.shape[1]), d),
+            gate.reshape(b, qq, -1),
+            pos.reshape(b, qq),
+            kvl, qlen, pages2,
+            topk_buf.reshape(b, qq, -1),
+            slots,
+        )
+        wb_r, wb_v = brs_v.reshape(-1), bvs_v.reshape(-1, di)
+        p_b = p_b.at[wb_r].set(wb_v)
+        p_ring = p_ring.at[slots].set(w_rv)
+        attn_cat = outs_v.reshape(b * qq, -1)
+        tk_cat = tks_v.reshape(b * qq, -1)
 
     p_ring = p_ring.at[0].set(0)
-    h2 = hyper_conn.hc_combine_bf16(jnp, h, outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0), inj)
+    h2 = hyper_conn.hc_combine_bf16(jnp, h, attn_cat, inj)
     mixed2, inj2 = hyper_conn.hc_before_bf16(jnp, lax, h2, _hc_obj(jw.mlp_hc), hidden, hc)
     md = jw.moe
     s13 = None if int(md.bound[2].shape[0]) == 0 else md.bound[2]
@@ -173,14 +191,11 @@ def _mtp_step_core(
     multi_out = hyper_conn.hc_combine_bf16(jnp, h2, moe_o, inj2)
     res = (
         qbt.hc_final_mix(jnp, lax, multi_out, _hc_obj(head.mixer), hc, hidden), multi_out,
-        tk_rows[0] if len(tk_rows) == 1 else jnp.concatenate(tk_rows, 0),
+        tk_cat,
         p_k.reshape(pools[0].shape), p_v.reshape(pools[1].shape), p_b.reshape(pools[2].shape), p_r.reshape(pools[3].shape), p_ring,
     )
     if not return_writes:
         return res
-    wb_r = w_brs[0] if len(w_brs) == 1 else jnp.concatenate(w_brs, 0)
-    wb_v = w_bvs[0] if len(w_bvs) == 1 else jnp.concatenate(w_bvs, 0)
-    w_rv = jnp.stack(w_rings, axis=0)
     return res + (tok, w_k, w_v, w_r, wb_r, wb_v, slots, w_rv)
 
 
@@ -194,7 +209,7 @@ class Qwen38MtpFace:
         num_pages: int, page_tokens: int, n: int = 1, ep: bool = True, gmm_fn: Any = None,
         aot_on: bool = False, buckets: Sequence[int] = _BUCKETS, q_buckets: Sequence[int] = _Q_BUCKETS,
         devices: Optional[Sequence[Any]] = None, propose_steps: Optional[Sequence[int]] = None,
-        p_max: Optional[int] = None, ssot: Optional[Any] = None,
+        p_max: Optional[int] = None, ssot: Optional[Any] = None, opts: Optional[Any] = None,
     ) -> None:
         if min(int(num_pages), int(page_tokens), int(n)) < 1:
             raise MtpDeviceError("invalid MTP geometry")
@@ -202,6 +217,7 @@ class Qwen38MtpFace:
         from jax.sharding import NamedSharding, PartitionSpec as P
 
         self.cfg, self._jax, self._lax, self._xp, self._P = cfg, jax, lax, jnp, P
+        self._opts = opts if type(opts) is decode_opts.Qwen38DecodeOpts else decode_opts.parse_decode_opts(opts)
         self.num_pages, self.page_tokens, self.pad_page, self._n = int(num_pages), int(page_tokens), int(num_pages), int(n)
         self.buckets = tuple(int(b) for b in buckets if int(b) % self._n == 0) or (self._n,)
         self.q_buckets = tuple(int(q) for q in q_buckets) or _Q_BUCKETS
@@ -236,12 +252,24 @@ class Qwen38MtpFace:
             self._gmm_fn = quant_bind.make_ep_gmm(gmm_fn, jax, lax, jnp, self._n, self._e_l) if (self._ep_active and gmm_fn is not None) else gmm_fn
         self._lm_head_host = lm_head
         with jax.default_device(self._local_dev):
-            self._lm_head_nk = self._place_repl(lm_head, dtype=(jnp.bfloat16 if is_tpu else jnp.float32))
-            self._lm_head_t = jax.jit(lambda x: x.T, out_shardings=self._repl)(self._lm_head_nk)
-            spec_bind.block_ready_tree((self._lm_head_nk, self._lm_head_t))
+            lm_dt = jnp.bfloat16 if is_tpu else jnp.float32
+            self._lm_head_t = None
+            if self._opts.lm_head_mode == "vocab_sharded" and self._n > 1:
+                self._head_sampler = sharded_head.make_head_sampler(
+                    "vocab_sharded", jax, lm_head, mesh=self._mesh, repl_sharding=self._repl, axis=_DP_AXIS, dtype=lm_dt,
+                )
+                self._lm_head_nk = None
+                self._lm_head_stable = self._head_sampler.weight
+            else:
+                self._lm_head_nk = self._place_repl(lm_head, dtype=lm_dt)
+                self._head_sampler = sharded_head.make_head_sampler(
+                    "replicated", jax, self._lm_head_nk, repl_sharding=self._repl, axis=_DP_AXIS,
+                )
+                self._lm_head_stable = self._lm_head_nk
+            spec_bind.block_ready_tree((self._lm_head_stable,))
             self._jw_flat, self._jw_rb = qwl.flatten_segment_layer(jw_raw)
             self._place_weights(jw_raw, is_tpu)
-            self._jw_flat, self._propose_stable = (), (self._jw_stable, self._lm_head_nk)
+            self._jw_flat, self._propose_stable = (), (self._jw_stable, self._lm_head_stable)
             pgs, pt, c, p_dt = self.num_pages + 1, self.page_tokens, int(cfg.indexer_compress_ratio), (jnp.bfloat16 if is_tpu else jnp.float32)
             specs = (((pgs, pt, int(cfg.num_key_value_heads), int(cfg.head_dim)), p_dt),) * 2 + (
                 ((pgs, pt // c, int(cfg.indexer_head_dim)), jnp.float32),
@@ -321,7 +349,7 @@ class Qwen38MtpFace:
         self._jw_stable, self._jw_specs, self._ep_indices = tuple(placed), tuple(specs), tuple(ep_pos)
 
     def release_host_lm_head(self) -> None:
-        if self._lm_head_t is not None:
+        if self._lm_head_nk is not None or self._head_sampler is not None:
             self._lm_head_host = None
 
     def _validate_draft_state_blocks(self, blocks: Sequence[int]) -> None:
@@ -407,16 +435,21 @@ class Qwen38MtpFace:
         return self._layer_exec.get_or_build(key, _build, donate_argnums=((12, 13, 14, 15, 16) if with_mm else (10, 11, 12, 13, 14)))
 
     def _propose_fn(self, bucket: int, steps: int, skip_topk: bool, return_logits: bool, include_seed_tok: bool = False) -> Any:
-        key = ("mtp_propose", int(bucket), int(steps), bool(skip_topk), bool(return_logits), bool(include_seed_tok))
+        lm_mode = str(self._opts.lm_head_mode)
+        key: Tuple[Any, ...] = ("mtp_propose", int(bucket), int(steps), bool(skip_topk), bool(return_logits), bool(include_seed_tok))
+        if lm_mode != "replicated" and self._head_sampler.mode == "vocab_sharded":
+            key = key + (lm_mode,)
 
         def _build() -> Any:
             P, lax, jax, jnp = self._P, self._lax, self._jax, self._xp
             b_loc, st_n, pp, pad_pg = int(bucket) // self._n, int(steps), self.p_max, self.pad_page
             ep_idxs, jw_rb, cfg, gmm, n = set(self._ep_indices), self._jw_rb, self.cfg, self._gmm_fn, self._n
             ep_ax, ep_sz = (_DP_AXIS if self._ep_active else ""), (self._n if self._ep_active else 1)
+            use_vsh = (not return_logits) and self._head_sampler.mode == "vocab_sharded" and self._head_sampler.axis is not None
+            orig_v = int(self._head_sampler._orig_vocab) if use_vsh else 0
 
             def body(tok_d, pos_d, kvl_d, ql_d, bt_d, sl_d, multi_l, topk_l, w_st, p0, p1, p2, p3, p4):
-                jw_s, lm_nk = w_st
+                jw_s, lm_w = w_st
                 jw, m_cur, tk_cur = _rebuild_jw(jw_rb, jw_s, ep_idxs), multi_l, topk_l
                 r = lax.axis_index(_DP_AXIS) if n > 1 else jnp.int32(0)
                 ids_c, pos_c, kvl_c, ql_c, pg_l, sl_l = self._slice_dp(r, b_loc, 1, pp, tok_d, pos_d, kvl_d, ql_d, bt_d, sl_d)
@@ -430,11 +463,15 @@ class Qwen38MtpFace:
                     )
                     p0, p1, p2, p3, p4 = mtp_bridge.merge_pools_slices(lax, jnp, n, (p0, p1, p2, p3, p4), (p0o, p1o, p2o, p3o, p4o), wt, wk, wv, wr, wbr, wbv, wsl, wrv)
                     if return_logits:
-                        lg = lax.dot_general(s_l.astype(lm_nk.dtype), lm_nk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+                        lg = lax.dot_general(s_l.astype(lm_w.dtype), lm_w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
                         nxt_tok = jnp.argmax(lg, axis=-1).astype(jnp.int32)
                         lg_steps.append(lg)
+                    elif use_vsh:
+                        s_all = lax.all_gather(s_l, _DP_AXIS, axis=0, tiled=True)
+                        tok_all = sharded_head.sharded_greedy_argmax_core(jnp, lax, s_all, lm_w, axis=_DP_AXIS, orig_vocab=orig_v).astype(jnp.int32)
+                        nxt_tok = lax.dynamic_slice(tok_all, (r * jnp.int32(b_loc),), (b_loc,))
                     else:
-                        nxt_tok = mod_sampling.greedy_sample_chunked_jax(s_l, lm_nk).astype(jnp.int32)
+                        nxt_tok = mod_sampling.greedy_sample_chunked_jax(s_l, lm_w).astype(jnp.int32)
                     tok_steps.append(nxt_tok)
                     m_steps.append(m_o)
                     if si + 1 < st_n:
@@ -444,9 +481,10 @@ class Qwen38MtpFace:
                 tok_out = jnp.stack([seed_toks] + tok_steps, axis=1) if include_seed_tok else jnp.stack(tok_steps, axis=1)
                 return (tok_out, jnp.stack(m_steps, axis=1), (jnp.stack(lg_steps, axis=1) if return_logits else jnp.zeros((1,), jnp.float32)), tk_cur, p0, p1, p2, p3, p4)
 
+            lm_sp = P(_DP_AXIS, None) if self._head_sampler.mode == "vocab_sharded" else P()
             return spmd_mesh.shard_map_compat(
                 jax, body, mesh=self._mesh,
-                in_specs=(P(),) * 6 + (P(_DP_AXIS), P(_DP_AXIS), (self._jw_specs, P()), P(), P(), P(), P(), P()),
+                in_specs=(P(),) * 6 + (P(_DP_AXIS), P(_DP_AXIS), (self._jw_specs, lm_sp), P(), P(), P(), P(), P()),
                 out_specs=(P(_DP_AXIS), P(_DP_AXIS), (P(_DP_AXIS) if return_logits else P()), P(_DP_AXIS), P(), P(), P(), P(), P()),
             )
 
@@ -506,12 +544,15 @@ class Qwen38MtpFace:
             rows_np = pad_r
         x_dev = self._place_repl(rows_np)
         if not return_logits:
+            if self._head_sampler.mode == "vocab_sharded":
+                return spmd_mesh.to_host_np(jax, self._head_sampler.sample_greedy(x_dev), dtype=np.int64)[:n_r], None
             return spmd_mesh.to_host_np(jax, mod_sampling.compiled_greedy_sample_chunked(x_dev, self._lm_head_nk), dtype=np.int64)[:n_r], None
+        lm_full = self._place_repl(self._lm_head_host, dtype=xp.float32) if self._lm_head_nk is None else self._lm_head_nk
         fn = self._greedy_jits.setdefault(
             (True, b_pad),
             jax.jit(lambda x, w: (lambda lg: (lg, xp.argmax(lg, axis=-1)))(lax.dot_general(x.astype(w.dtype), w, (((1,), (1,)), ((), ())), preferred_element_type=xp.float32)), out_shardings=(self._repl, self._repl)),
         )
-        lg, arg = fn(x_dev, self._lm_head_nk)
+        lg, arg = fn(x_dev, lm_full)
         return spmd_mesh.to_host_np(jax, arg, dtype=np.int64)[:n_r], spmd_mesh.to_host_np(jax, lg, dtype=np.float32)[:n_r]
 
     def sample_tokens(
@@ -519,8 +560,11 @@ class Qwen38MtpFace:
         rng_key: Any = None, is_logits: bool = False,
     ) -> Any:
         if temperatures is None and top_ks is None and top_ps is None and not is_logits:
+            if self._head_sampler.mode == "vocab_sharded":
+                return self._head_sampler.sample_greedy(hidden_or_logits)
             return mod_sampling.compiled_greedy_sample_chunked(hidden_or_logits, self._lm_head_nk)
-        return mod_sampling.compiled_sample_tokens(hidden_or_logits, None if is_logits else self._lm_head_nk, temperatures=temperatures, top_ks=top_ks, top_ps=top_ps, rng_key=rng_key)
+        lm_w = self._place_repl(self._lm_head_host, dtype=self._xp.float32) if (not is_logits and self._lm_head_nk is None) else self._lm_head_nk
+        return mod_sampling.compiled_sample_tokens(hidden_or_logits, None if is_logits else lm_w, temperatures=temperatures, top_ks=top_ks, top_ps=top_ps, rng_key=rng_key)
 
     def _pick_bucket(self, batch: int) -> int:
         return next((b for b in self.buckets if b >= batch), ((batch + self._n - 1) // self._n) * self._n)
@@ -785,7 +829,7 @@ def _prewarm_mtp_bridge_jobs(
     face: Any, buckets: Sequence[int], q_list: Sequence[int], pps_list: Sequence[int],
 ) -> List[Tuple[Any, Any, Tuple[Any, ...]]]:
     del pps_list
-    if "_lm_head_nk" not in dir(face) or "_mesh" not in dir(face) or "_greedy_jits" not in dir(face):
+    if "_lm_head_stable" not in dir(face) or "_mesh" not in dir(face) or "_greedy_jits" not in dir(face):
         return []
     jax, xp, np = face._jax, face._xp, qbt._np()
     hidden, expect = int(face.cfg.hidden_size), int(face.cfg.hc_dim)
@@ -820,10 +864,10 @@ def _prewarm_mtp_bridge_jobs(
             for cqb in (int(q) for q in face.q_buckets):
                 for wp in (False, True):
                     br_fn = mtp_bridge.get_single_bridge_fn(face, cb, cqb, cb, face.p_max, with_propose=wp)
-                    jobs.append((("mtp_bridge_single", cb, cqb, cb, wp), br_fn, (shb_s((cb * cqb, hidden), xp.float32), shb_s((cb * cqb, expect), xp.float32), rep_s((cb,), xp.int32), rep_s((cb,), xp.int32), face._lm_head_nk)))
+                    jobs.append((("mtp_bridge_single", cb, cqb, cb, wp), br_fn, (shb_s((cb * cqb, hidden), xp.float32), shb_s((cb * cqb, expect), xp.float32), rep_s((cb,), xp.int32), rep_s((cb,), xp.int32), face._lm_head_stable)))
                     post_fn = mtp_bridge._get_post_bridge_fn(face, cb, cb, expect, with_propose=wp)
                     ql_s = rep_s((cb,), xp.int32)
-                    jobs.append((("mtp_bridge_post", cb, cb, expect, wp), post_fn, (rep_s((cb, hidden)), rep_s((cb, expect)), ql_s, face._lm_head_nk)))
+                    jobs.append((("mtp_bridge_post", cb, cb, expect, wp), post_fn, (rep_s((cb, hidden)), rep_s((cb, expect)), ql_s, face._lm_head_stable)))
     return jobs
 
 
@@ -842,6 +886,7 @@ def load_mtp_face_for_runner(runner: Any, *, num_pages: int, page_tokens: int, g
         aot_on=bool(spmd is not None and (spmd.aot_dispatch or spmd.enable_cuda_graph)),
         buckets=bks, q_buckets=qbks, devices=rdevs or None,
         propose_steps=tuple(sorted({1, max(1, gen_n - 1), max(1, gen_n)})),
+        opts=decode_opts.parse_decode_opts(rcfg),
     )
     if spmd is not None:
         face._pd_role = "prefill" if spmd.is_pd_prefill else ("decode" if spmd.is_pd_decode else "both")

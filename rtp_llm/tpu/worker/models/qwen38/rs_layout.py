@@ -176,4 +176,62 @@ def gather_local_shards_to_repl(
     return jax_mod.device_put(out_np, repl_sh)
 
 
-__all__ = ["_BUCKETS", "_MAX_TOKS", "_MODE_SPLIT", "_RS_AXIS", "_pack_ple", "copy_pool_arrays", "gather_local_shards_to_repl", "runner_copy_blocks"]
+def row_rank_aligned(
+    blocks_per_rank: int, slots_per_rank: int, kvl_rows: Sequence[Any],
+    slots_rows: Sequence[Any], pages2_rows: Sequence[Any], n: int, *,
+    page_tokens: Optional[int] = None, pad_page: Optional[int] = None, q: int = 1,
+) -> bool:
+    """Return True iff every active row's state slot and KV pages reside on its owning DP rank."""
+    n_dp = int(n)
+    if n_dp <= 1:
+        return True
+    bpr, spr, n_rows = int(blocks_per_rank), int(slots_per_rank), len(slots_rows)
+    if bpr <= 0 or spr <= 0 or n_rows <= 0 or (n_rows % n_dp) != 0:
+        return False
+    b_loc = n_rows // n_dp
+    total_blocks = bpr * n_dp
+    eff_pad = (total_blocks - 1) if pad_page is None else int(pad_page)
+    pt = int(page_tokens) if (page_tokens is not None and int(page_tokens) > 0) else 0
+    for i in range(n_rows):
+        rk = i // b_loc
+        sl = int(slots_rows[i])
+        if sl == 0:
+            continue
+        if sl < 0 or (sl // spr) != rk:
+            return False
+        pgs = pages2_rows[i]
+        if pt > 0:
+            n_live = max(1, (int(kvl_rows[i]) + max(1, int(q)) + pt - 1) // pt)
+            check_pgs = pgs[:n_live]
+            for p in check_pgs:
+                pi = int(p)
+                if pi < 0 or pi >= total_blocks or (pi // bpr) != rk:
+                    return False
+        else:
+            for p in pgs:
+                pi = int(p)
+                if pi == eff_pad:
+                    continue
+                if pi < 0 or pi >= total_blocks or (pi // bpr) != rk:
+                    return False
+    return True
+
+
+def select_kv_cap(kv_len_buckets: Sequence[int], max_kv_toks: int, page_tokens: int, p_max: int) -> int:
+    """Select smallest configured KV page capacity >= ceil(max_kv_toks / page_tokens), capped at ``p_max``."""
+    p_lim = max(1, int(p_max))
+    if not kv_len_buckets or int(page_tokens) <= 0:
+        return p_lim
+    pt = int(page_tokens)
+    need_p = max(1, (int(max_kv_toks) + pt - 1) // pt)
+    caps = sorted({min(p_lim, max(1, (int(tb) + pt - 1) // pt)) for tb in kv_len_buckets if int(tb) > 0})
+    for c in caps:
+        if c >= need_p:
+            return c
+    return p_lim
+
+
+__all__ = [
+    "_BUCKETS", "_MAX_TOKS", "_MODE_SPLIT", "_RS_AXIS", "_pack_ple", "copy_pool_arrays",
+    "gather_local_shards_to_repl", "row_rank_aligned", "runner_copy_blocks", "select_kv_cap",
+]

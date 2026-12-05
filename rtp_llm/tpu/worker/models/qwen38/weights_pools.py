@@ -586,6 +586,7 @@ def build_spmd_scan_weights(
     cfg: Qwen38FlashNextConfig, layers: Sequence[Any], mixer: Any, *,
     jax: Any, lax: Any, jnp: Any, mesh: Any, cp_sz: int, tp_sz: int, ep_sz: int,
     P: Any, ep_axes: Tuple[Any, ...] = ("cp", "tp"), dense_fp8_weights: Optional[bool] = None,
+    include_shared_local: bool = False,
 ) -> SpmdScanWeightsPack:
     devs = list(mesh.devices.flat)
     dev_key = tuple(spmd_mesh.device_id(d, i) for i, d in enumerate(devs))
@@ -597,7 +598,7 @@ def build_spmd_scan_weights(
             cfg, layers, mixer, flatten_fn=flatten_segment_layer, make_bound_fn=make_dense_bound,
             jax=jax, lax=lax, jnp=jnp, mesh=mesh, cp_sz=cp_sz, tp_sz=tp_sz, ep_sz=ep_sz,
             P=P, ep_axes=ep_axes, dense_fp8=dense_fp8, devs=devs, dev_key=dev_key,
-            is_tpu=is_tpu, is_nvfp4=is_nvfp4,
+            is_tpu=is_tpu, is_nvfp4=is_nvfp4, include_shared_local=include_shared_local,
         )
     e_l = int(cfg.num_experts) // max(1, int(ep_sz))
     repl_sh = jax.sharding.NamedSharding(mesh, P())

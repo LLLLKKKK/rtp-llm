@@ -12,6 +12,8 @@ _SUBMODULES: Tuple[str, ...] = (
     "prefill_scan_weights", "prefill_spmd", "rs_layout", "rs_rollback", "decode_rs",
     "mtp_bridge", "mtp_exec", "pd_kv_wire", "warmup_plan", "runner",
     "pool_sharding", "qsa_paged_attn", "tp_dense_sharding",
+    "opt_flags", "prefill_meta_pack", "prefill_chunking",
+    "decode_opts", "decode_pool_merge", "decode_qsa", "decode_exec", "decode_host_stage", "spec_2graph_ops",
 )
 
 

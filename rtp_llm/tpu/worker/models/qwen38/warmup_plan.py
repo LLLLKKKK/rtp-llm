@@ -118,17 +118,27 @@ def run_prefill_warmup_plan(
     emb_w = ex._embed_tp if ex._is_tp_sp else ex._embed_bf16
     s_1d, s_tok, s_rep = ex._sharding_1d, ex._sharding_tok, ex._sharding_repl
     sds = jax.ShapeDtypeStruct
+    use_mp = bool(ex._opt_flags.meta_pack) if "_opt_flags" in dir(ex) else False
     try:
         for t_pad in bks:
-            ids_d = sds((t_pad,), jnp.int32, sharding=(s_rep if ex._is_tp_sp else s_1d))
-            pos_d, sids_d = sds((t_pad,), jnp.int32, sharding=s_1d), sds((t_pad,), jnp.int32, sharding=s_1d)
-            val_d, sts_d = sds((t_pad,), jnp.bool_, sharding=s_1d), sds((t_pad,), jnp.bool_, sharding=s_1d)
-            rp_t3_d = sds((t_pad, 3), jnp.int32, sharding=s_tok)
             mm_emb_d, mm_mask_d = ex._zero_mm(t_pad)
-            eh = (ids_d, pos_d, rp_t3_d, sids_d, val_d, sts_d, mm_emb_d, mm_mask_d)
             ek, efn = ex._get_embed_fn(t_pad)
-            stage1_jobs.append(layer_compile.StagePrecompileJob(ek, efn, eh + (emb_w,), aot_split=layer_compile.StageAotSplit(eh, emb_w, ())))
-            stage1_meta[t_pad] = (pos_d, rp_t3_d, sids_d, val_d, sts_d)
+            if use_mp:
+                from . import prefill_meta_pack
+
+                lay = prefill_meta_pack.build_meta_layout(t_pad, ex._s_max, ex._p_max)
+                packed_d = sds((lay.total,), jnp.int32, sharding=s_rep)
+                eh_mp = (packed_d, mm_emb_d)
+                stage1_jobs.append(layer_compile.StagePrecompileJob(ek, efn, eh_mp + (emb_w,), aot_split=layer_compile.StageAotSplit(eh_mp, emb_w, ())))
+                stage1_meta[t_pad] = (ek,)
+            else:
+                ids_d = sds((t_pad,), jnp.int32, sharding=(s_rep if ex._is_tp_sp else s_1d))
+                pos_d, sids_d = sds((t_pad,), jnp.int32, sharding=s_1d), sds((t_pad,), jnp.int32, sharding=s_1d)
+                val_d, sts_d = sds((t_pad,), jnp.bool_, sharding=s_1d), sds((t_pad,), jnp.bool_, sharding=s_1d)
+                rp_t3_d = sds((t_pad, 3), jnp.int32, sharding=s_tok)
+                eh = (ids_d, pos_d, rp_t3_d, sids_d, val_d, sts_d, mm_emb_d, mm_mask_d)
+                stage1_jobs.append(layer_compile.StagePrecompileJob(ek, efn, eh + (emb_w,), aot_split=layer_compile.StageAotSplit(eh, emb_w, ())))
+                stage1_meta[t_pad] = (ek, pos_d, rp_t3_d, sids_d, val_d, sts_d)
             if ple_on_tpu:
                 pk, pfn = _get_or_build_ple_fn(ex, t_pad)
                 n_ple, lkp0 = len(ex._ple_layers), ex._layers[ex._ple_layers[0]].ple_lookup
@@ -151,12 +161,20 @@ def run_prefill_warmup_plan(
         stage_keys_seen: Set[Any] = {j.key for j in stage1_jobs}
 
         for t_pad in bks:
-            pos_d, rp_t3_d, sids_d, val_d, sts_d = stage1_meta[t_pad]
-            h_info, cpm_info = _compiled_out_sds(jax, stage1_built[("prefill", "embed", int(t_pad))])
+            ek = stage1_meta[t_pad][0]
+            if use_mp:
+                (
+                    h_info, cpm_info, pos_d, rp_t3_d, sids_d, val_d, sts_d,
+                    pos_all_d, sids_all_d, val_all_d, rp_all_d,
+                    pt_d, kv_d, ob0_d, scal_d, tr_d, sts_all_d, slots_d, lt_d,
+                ) = _compiled_out_sds(jax, stage1_built[ek])
+            else:
+                _, pos_d, rp_t3_d, sids_d, val_d, sts_d = stage1_meta[t_pad]
+                h_info, cpm_info = _compiled_out_sds(jax, stage1_built[ek])
+                pos_all_d, sids_all_d = sds((t_pad,), jnp.int32, sharding=s_rep), sds((t_pad,), jnp.int32, sharding=s_rep)
+                val_all_d, sts_all_d = sds((t_pad,), jnp.bool_, sharding=s_rep), sds((t_pad,), jnp.bool_, sharding=s_rep)
+                rp_all_d, tr_d = sds((t_pad, 3), jnp.int32, sharding=s_rep), sds((), jnp.int32, sharding=s_rep)
             ple_info = _compiled_out_sds(jax, stage1_built[("prefill", "ple_lookup", int(t_pad))]) if ple_on_tpu else _ple_host_sds(ex, t_pad)
-            pos_all_d, sids_all_d = sds((t_pad,), jnp.int32, sharding=s_rep), sds((t_pad,), jnp.int32, sharding=s_rep)
-            val_all_d, sts_all_d = sds((t_pad,), jnp.bool_, sharding=s_rep), sds((t_pad,), jnp.bool_, sharding=s_rep)
-            rp_all_d, tr_d = sds((t_pad, 3), jnp.int32, sharding=s_rep), sds((), jnp.int32, sharding=s_rep)
             base_meta = (pos_d, rp_t3_d, sids_d, val_d, sts_d, ple_info, cpm_info, pos_all_d, sids_all_d, val_all_d, rp_all_d, pt_d, kv_d, ob0_d, scal_d, tr_d)
             nb_pad = (t_pad // c_rat) + 1
             for grp, (ps_g, psc_g, gs_g, qs_g) in zip(ex._head_groups + ex._tail_groups, ex._grp_slot_meta):
@@ -239,7 +257,6 @@ def run_decode_rs_warmup_plan(
     capture_aux_modes: Sequence[bool] = (False,), workers: int = 0, pps_ladder: Optional[Sequence[int]] = None,
 ) -> DecodeRsWarmupResult:
     """Batch ALL decode_rs group + embed + final_norm jobs directly on SSOT store shapes."""
-    del pps_ladder
     sync_store = not (
         ex._store is not None
         and ex._store._active_mesh is not None
@@ -263,6 +280,19 @@ def run_decode_rs_warmup_plan(
         arr = ex._store._by_kind[kind][lyr]
         pm_sds.setdefault(kind, {})[lyr] = jax.ShapeDtypeStruct(tuple(int(d) for d in arr.shape), arr.dtype, sharding=st_sh)
 
+    if "_opts" in dir(ex) and ex._opts.kv_len_buckets:
+        from . import rs_layout
+        raw_pps = {
+            rs_layout.select_kv_cap(ex._opts.kv_len_buckets, int(tb), ex._page_tokens, ex._p_max)
+            for tb in ex._opts.kv_len_buckets
+        } | {int(ex._p_max)}
+        if pps_ladder is not None:
+            raw_pps |= {min(int(ex._p_max), max(1, int(p))) for p in pps_ladder}
+        eff_pps: Tuple[int, ...] = tuple(sorted(raw_pps))
+    else:
+        del pps_ladder
+        eff_pps = (int(ex._p_max),)
+
     all_jobs: List[layer_compile.StagePrecompileJob] = []
     seen_keys, grp_keys, stage_keys, warmed = set(), set(), set(), []
     use_disk_cache = str(jax.default_backend()) != "cpu"
@@ -271,7 +301,6 @@ def run_decode_rs_warmup_plan(
     try:
         for b in valid_b:
             b_loc = b // ex._n
-            bt_s = sds((b, ex._p_max), xp.int32, sharding=ex._repl)
             kvl_s = sds((b,), xp.int32, sharding=ex._repl)
             sl_s = sds((b,), xp.int32, sharding=ex._repl)
             fr_s = sds((b,), xp.bool_, sharding=ex._repl)
@@ -286,25 +315,30 @@ def run_decode_rs_warmup_plan(
                     seen_keys.add(ek)
                     stage_keys.add(ek)
                     all_jobs.append(layer_compile.StagePrecompileJob(ek, efn, (tok_s, ex._emb_stable), aot_split=layer_compile.StageAotSplit((tok_s,), ex._emb_stable, ())))
-                cap_t0_modes = (False, True) if (qq > 1 and True in (bool(c) for c in capture_aux_modes) and cap_t0_ok) else (False,)
-                for hf_m in (False, True):
-                    for cap_t0 in cap_t0_modes:
-                        for grp in ex._layer_groups:
-                            w_g, sp_g, p_geom, p_sl_g, p_sc_g = meta_by_sig[grp.sig]
-                            gk, gfn = ex._get_group_fn(grp.sig, sp_g, b, qq, p_geom, has_fresh=hf_m, capture_tok0=cap_t0, sharded_pool=sh_pool)
-                            if gk not in seen_keys:
-                                seen_keys.add(gk)
-                                grp_keys.add(gk)
-                                all_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_sds, ex._group_state_rs(grp, pm_sds, sharded_pool=False), w_g, (bt_s, kvl_s, sl_s, fr_s, rp_s, ob_s, pd_sds, p_sl_g, p_sc_g))))
-                for cap in (bool(c) for c in capture_aux_modes):
-                    fk, ffn = ex._get_final_fn(b, qq, cap)
-                    if fk not in seen_keys:
-                        seen_keys.add(fk)
-                        stage_keys.add(fk)
-                        all_jobs.append(layer_compile.StagePrecompileJob(fk, ffn, (h_sds, ex._m_flat_stable), aot_split=layer_compile.StageAotSplit((h_sds,), ex._m_flat_stable, ())))
-                    w_item = (b, qq, ex._p_max, cap)
-                    warmed.append(w_item)
-                    ex._compiled.setdefault(w_item, 0.0)
+                use_ptk = ("_opts" in dir(ex) and ex._opts.verify_rollback == "per_token")
+                cap_t0_modes = (False,) if use_ptk else ((False, True) if (qq > 1 and True in (bool(c) for c in capture_aux_modes) and cap_t0_ok) else (False,))
+                cap_k_modes = (qq,) if (use_ptk and qq > 1) else (0,)
+                for eff_p in eff_pps:
+                    bt_s = sds((b, eff_p), xp.int32, sharding=ex._repl)
+                    for hf_m in (False, True):
+                        for cap_t0 in cap_t0_modes:
+                            for cap_k in cap_k_modes:
+                                for grp in ex._layer_groups:
+                                    w_g, sp_g, p_geom, p_sl_g, p_sc_g = meta_by_sig[grp.sig]
+                                    gk, gfn = ex._get_group_fn(grp.sig, sp_g, b, qq, p_geom, has_fresh=hf_m, capture_tok0=cap_t0, sharded_pool=sh_pool, p_max_ov=eff_p, capture_k=cap_k)
+                                    if gk not in seen_keys:
+                                        seen_keys.add(gk)
+                                        grp_keys.add(gk)
+                                        all_jobs.append(layer_compile.StagePrecompileJob(gk, gfn, (h_sds, ex._group_state_rs(grp, pm_sds, sharded_pool=False), w_g, (bt_s, kvl_s, sl_s, fr_s, rp_s, ob_s, pd_sds, p_sl_g, p_sc_g))))
+                    for cap in (bool(c) for c in capture_aux_modes):
+                        fk, ffn = ex._get_final_fn(b, qq, cap)
+                        if fk not in seen_keys:
+                            seen_keys.add(fk)
+                            stage_keys.add(fk)
+                            all_jobs.append(layer_compile.StagePrecompileJob(fk, ffn, (h_sds, ex._m_flat_stable), aot_split=layer_compile.StageAotSplit((h_sds,), ex._m_flat_stable, ())))
+                        w_item = (b, qq, eff_p, cap)
+                        warmed.append(w_item)
+                        ex._compiled.setdefault(w_item, 0.0)
         ex._layer_exec.precompile_stage_jobs(
             all_jobs, label="qwen38_decode:warmup", workers=eff_w, use_exec_disk_cache=use_disk_cache,
         )

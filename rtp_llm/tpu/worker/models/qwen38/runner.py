@@ -28,8 +28,8 @@ from rtp_llm.tpu.worker.runtime import (
 from rtp_llm.tpu.worker.weights import peer_clone, safetensors_io as stio, spec_bind
 
 from . import (
-    batch_types as qbt, config as qcfg, decode_rs, mtp_bridge, pd_kv_wire, pools_store, prefill_scan_weights,
-    prefill_spmd, rs_layout, warmup_plan, weight_patterns as qwp, weights_pools as qwl,
+    batch_types as qbt, config as qcfg, decode_opts, decode_rs, mtp_bridge, opt_flags, pd_kv_wire, pools_store,
+    prefill_scan_weights, prefill_spmd, rs_layout, spec_2graph_ops, warmup_plan, weight_patterns as qwp, weights_pools as qwl,
 )
 from .mtp_exec import (
     DeviceQsaPools, MTP_SEGMENT_JIT_CONFIG_KEY, MtpDeviceError, MtpSegmentJitError, Qwen38MtpFace,
@@ -84,6 +84,7 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
     features: Any = None
     _spmd_cfg: Any = None
     _mtp_device_obj: Any = None
+    _two_graph_coord: Any = None
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -92,6 +93,7 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
         self.model_path = self.qwen38_config = self.features = self._spmd_cfg = self._kv_override = None
         self._device_weights = self._seg_weights = self._store = self._prefill_spmd = self._decode_rs = None
         self._mtp_device_obj = self._layer_exec = self.layer_exec = self.device = self.pools = None
+        self._two_graph_coord = None
         self._host_future_token_map = self.state_slots = self.state_pool_bytes = None
         self.kv_num_blocks = self.kv_page_tokens = self.indexer_num_blocks = self.ple_conv_slots = self.draft_num_blocks = None
         self.decode_buckets, self.decode_pages_per_seq, self.devices, self.device_index = [1], 1, (), 0
@@ -299,9 +301,34 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
                 dense_fp8_weights=qcfg.resolve_dense_fp8_weights(f, self.qwen38_config),
                 warmup_long_pps=self._warmup_long_pps(),
                 ssot=self._ssot_qsa, p_max=int(self._ssot_qsa.spec.p_max),
+                opts=decode_opts.parse_decode_opts(self.config),
             )
             self._sync_layer_exec()
         return self._decode_rs
+
+    def _ensure_two_graph_coord(self) -> Any:
+        if self._two_graph_coord is None:
+            self._two_graph_coord = spec_2graph_ops.maybe_create_qwen38_two_graph_coordinator(self)
+        return self._two_graph_coord
+
+    @property
+    def supports_future_map_target_verify(self) -> bool:
+        return self._ensure_two_graph_coord() is not None
+
+    def submit_graph1(self, inputs: Mapping[str, Any]) -> Dict[str, Any]:
+        if (coord := self._ensure_two_graph_coord()) is None:
+            raise RuntimeError("Qwen3.8 2-graph spec coordinator is not enabled")
+        return coord.submit_graph1(inputs)
+
+    def spec_accept_and_propose_submit(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        if (coord := self._ensure_two_graph_coord()) is None:
+            raise RuntimeError("Qwen3.8 2-graph spec coordinator is not enabled")
+        return coord.submit_graph2(inputs)
+
+    def spec_accept_and_propose_fetch(self, handle: int, *, block: bool = True, timeout_ms: int = 30000) -> Dict[str, Any]:
+        if (coord := self._ensure_two_graph_coord()) is None:
+            raise RuntimeError("Qwen3.8 2-graph spec coordinator is not enabled")
+        return coord.fetch_graph2(int(handle), block=bool(block), timeout_ms=int(timeout_ms))
 
     def _ensure_executors(self) -> None:
         if self._store is not None:
@@ -332,10 +359,12 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
                 dense_fp8_weights=qcfg.resolve_dense_fp8_weights(self.features, self.qwen38_config),
                 on_scan_pack_built=_on_prefill_scan_pack, drop_scan_cache=drop_default, keep_scanned_layer_w=False,
                 ssot=self._ssot_qsa, p_max=int(self._ssot_qsa.spec.p_max),
+                opt_flags=opt_flags.parse_prefill_opt_flags(self.config),
             )
             self._prefill_spmd._runner_pools = self.pools
         if not self._spmd_cfg.is_pd_prefill:
             self._ensure_decode_rs()
+        self._two_graph_coord = self._ensure_two_graph_coord()
         self._sync_layer_exec()
 
     def _refresh_ple_lookups(self) -> None:
@@ -424,6 +453,9 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
             out["prefill_spmd"] = self._prefill_spmd.stats()
         if self._auto_hbm_budget is not None:
             out["hbm_kv_budget"] = dict(self._auto_hbm_budget)
+        if self._two_graph_coord is not None:
+            out["supports_2graph_spec"] = True
+            out["two_graph_spec"] = self._two_graph_coord.stats()
         return out
 
     def _apply_host_subst(self, inputs: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
@@ -647,6 +679,8 @@ class Qwen38Runner(FixedRingRunnerMixin, spmd_runner.TpuSpmdRunner):
 
     def _on_async_reset_cb(self, dropped: List[int]) -> None:
         del dropped
+        if self._two_graph_coord is not None:
+            self._two_graph_coord.reset()
         if self._prefill_spmd is not None:
             self._prefill_spmd.close()
         self._prefill_spmd = self._decode_rs = self._store = self._seg_weights = None

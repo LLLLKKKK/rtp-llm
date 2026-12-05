@@ -291,6 +291,8 @@ def moe_forward_qwen38(
     ep_axis: str = "", ep_size: int = 1, sharded_tokens: bool = False, gmm_fn: Any = None,
     fp8_sgu: Any = None, fp8_sdn: Any = None, quant_mode: Optional[str] = None, phase: str = "decode",
     tp_axis: Optional[str] = None, tp_size: int = 1,
+    shared_local: Any = None, row_valid: Any = None, lowtok_max_tokens: int = 24,
+    tp_overlap_chunks: int = 1,
 ) -> Any:
     """Unified routed + shared MoE forward across Qwen3.8 prefill, RS decode, and MTP."""
     is_tpu, ep_s = (str(jax.default_backend()) == "tpu"), max(1, int(ep_size))
@@ -305,8 +307,22 @@ def moe_forward_qwen38(
         regime = ep_moe.select_decode_moe_regime(
             t_all, int(cfg.num_experts), topk, hid, int(cfg.moe_intermediate_size),
             w13, s13, ep_s, jax, has_shared=(fp8_sgu is not None and fp8_sdn is not None),
+            lowtok_max_tokens=int(lowtok_max_tokens),
         )
         if regime == "lowtok_fused":
+            if row_valid is not None:
+                rv = row_valid.reshape(-1).astype(jnp.bool_)
+                tw_l, ti_l = moe_router.route_softmax_topk(logits, topk, renorm=True, pre_softmax=False, jnp=jnp, lax=lax, jax=jax)
+                tw_l = jnp.where(rv[:, None], tw_l, jnp.float32(0.0))
+                ti_l = jnp.where(rv[:, None], ti_l, jnp.int32(-1))
+                return ep_moe.lowtok_ep_moe_decode_shared(
+                    lax.axis_index(ep_axis), m_in, None, w13, w2, s13, s2,
+                    fp8_sgu[2] if len(fp8_sgu) > 2 else fp8_sgu[0].T, fp8_sgu[1],
+                    fp8_sdn[2] if len(fp8_sdn) > 2 else fp8_sdn[0].T, fp8_sdn[1],
+                    shared_gate_w, topk=None, topk_w_loc=tw_l, topk_ids_loc=ti_l,
+                    ep_axis=ep_axis, ep_size=ep_s,
+                    n_loc_experts=int(w13.shape[0]), jnp=jnp, lax=lax,
+                ).astype(jnp.float32)
             return ep_moe.lowtok_ep_moe_decode_shared(
                 lax.axis_index(ep_axis), m_in, logits, w13, w2, s13, s2,
                 fp8_sgu[2] if len(fp8_sgu) > 2 else fp8_sgu[0].T, fp8_sgu[1],
@@ -316,6 +332,10 @@ def moe_forward_qwen38(
             ).astype(jnp.float32)
 
     topk_w, topk_ids = moe_router.route_softmax_topk(logits, topk, renorm=True, pre_softmax=False, jnp=jnp, lax=lax, jax=jax)
+    if row_valid is not None:
+        rv = row_valid.reshape(-1).astype(jnp.bool_)
+        topk_ids = jnp.where(rv[:, None], topk_ids, jnp.int32(-1))
+        topk_w = jnp.where(rv[:, None], topk_w, jnp.float32(0.0))
     if is_nvfp4:
         from rtp_llm.tpu.worker.kernels.nvfp4_moe import ep_dispatch as nvfp4_ep
 
@@ -372,7 +392,13 @@ def moe_forward_qwen38(
             )
 
     if is_prefill:
-        if len(shared_w) == 2:
+        if shared_local is not None:
+            from rtp_llm.tpu.worker.modules.moe import shared_expert_local
+
+            shared = shared_expert_local.shared_expert_local_forward(
+                jnp, lax, m_in, shared_local, shared_gate_w, inter=int(cfg.shared_expert_intermediate_size),
+            )
+        elif len(shared_w) == 2:
             tp_s = max(1, int(tp_size))
             tp_ax = tp_axis if tp_axis is not None else (ep_axis if ep_axis == "tp" else None)
             tp_layer = tp_dense_sharding.TpDenseShardedLayer(
@@ -380,11 +406,21 @@ def moe_forward_qwen38(
                 qsa_q_w=None, qsa_q_f8=None, qsa_kvi_w=None, qsa_kvi_f8=None, qsa_o_w=None, qsa_o_f8=None,
                 shared_gu_w=shared_w[0], shared_gu_f8=fp8_sgu, shared_dn_w=shared_w[1], shared_dn_f8=fp8_sdn,
             )
-            shared = tp_dense_sharding.tp_sp_shared_mlp_forward(
-                jnp, lax, m_in, tp_layer, shared_gate_w,
-                inter_loc=(int(cfg.shared_expert_intermediate_size) // tp_s),
-                tp_axis=tp_ax, tp_size=tp_s, use_fp8=bool(is_tpu and fp8_sgu is not None and fp8_sdn is not None),
-            )
+            if int(tp_overlap_chunks) > 1:
+                from rtp_llm.tpu.worker.modules.moe import shared_expert_local
+
+                shared = shared_expert_local.tp_sp_shared_mlp_overlap_forward(
+                    jnp, lax, m_in, tp_layer, shared_gate_w,
+                    inter_loc=(int(cfg.shared_expert_intermediate_size) // tp_s),
+                    tp_axis=tp_ax, tp_size=tp_s, use_fp8=bool(is_tpu and fp8_sgu is not None and fp8_sdn is not None),
+                    overlap_chunks=int(tp_overlap_chunks),
+                )
+            else:
+                shared = tp_dense_sharding.tp_sp_shared_mlp_forward(
+                    jnp, lax, m_in, tp_layer, shared_gate_w,
+                    inter_loc=(int(cfg.shared_expert_intermediate_size) // tp_s),
+                    tp_axis=tp_ax, tp_size=tp_s, use_fp8=bool(is_tpu and fp8_sgu is not None and fp8_sdn is not None),
+                )
         else:
             sh_g, sh_u, sh_d = shared_w[0], shared_w[1], shared_w[2]
             if fp8_sgu is not None and is_tpu:

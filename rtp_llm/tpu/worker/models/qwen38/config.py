@@ -18,6 +18,8 @@ from rtp_llm.tpu.worker.weights.ple_device import (
     resolve_ple_placement,
 )
 
+from .decode_opts import Qwen38DecodeOpts, parse_decode_opts
+from .opt_flags import PrefillOptFlags, parse_prefill_opt_flags
 from .weight_patterns import Qwen38WeightError
 
 LAYER_LINEAR = "linear_attention"
@@ -379,6 +381,8 @@ class Qwen38InitConfig:
     max_compiled_direct_shapes: int = 16
     prefill_high_mfu: bool = False
     prefill_token_buckets: Optional[Tuple[int, ...]] = None
+    decode_opts: Qwen38DecodeOpts = field(default_factory=Qwen38DecodeOpts)
+    prefill_opt_flags: PrefillOptFlags = field(default_factory=PrefillOptFlags)
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -494,6 +498,8 @@ def parse_init_config(cfg_map: Mapping[str, Any]) -> Qwen38InitConfig:
         sj_bks, ple_place, dense_fp8, ple_dt, pchunk,
         pool_explicit, bucket_grain, compile_cap,
         bool(high_mfu), pre_bks_opt,
+        parse_decode_opts(cfg_map),
+        parse_prefill_opt_flags(cfg_map),
     )
 
 

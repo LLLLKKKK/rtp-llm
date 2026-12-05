@@ -13,11 +13,13 @@ from rtp_llm.tpu.worker.core.prefill_contract import (
 )
 from rtp_llm.tpu.worker.modules.base import multimodal, ple as ple_mod
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
+from rtp_llm.tpu.worker.modules.moe import shared_expert_local
 from rtp_llm.tpu.worker.runtime import aot_compile, async_chain, layer_compile, spmd_mesh
 from rtp_llm.tpu.worker.weights import ple_device, spec_bind as sbind
 from rtp_llm.tpu.worker.weights.peer_clone import SpmdScanWeightsPack
 
-from . import pool_sharding, prefill_scan_weights, qsa_ops, qsa_paged_attn, tp_dense_sharding, warmup_plan
+from . import pool_sharding, prefill_chunking, prefill_meta_pack, prefill_scan_weights, qsa_ops, qsa_paged_attn, tp_dense_sharding, warmup_plan
+from .opt_flags import PrefillOptFlags, load_chunk_cost_table
 from .batch_types import (
     PleLayerWeights,
     SegmentBatch,
@@ -105,8 +107,11 @@ class Qwen38SpmdPrefill:
         on_scan_pack_built: Optional[Callable[[SpmdScanWeightsPack, Sequence[Any]], bool]] = None,
         drop_scan_cache: Optional[bool] = None, keep_scanned_layer_w: Optional[bool] = None,
         ssot: Optional[Any] = None, p_max: Optional[int] = None,
+        opt_flags: Optional[PrefillOptFlags] = None,
     ) -> None:
         self.cfg, self.weights, self.store, self.spmd_cfg = cfg, weights, store, spmd_cfg
+        self._opt_flags = opt_flags if opt_flags is not None else PrefillOptFlags()
+        self._chunk_cost_table = load_chunk_cost_table(self._opt_flags.chunk_cost_json)
         jax, lax, jnp = sbind.require_worker_jax()
         self._jax, self._lax, self._jnp, self._gmm_fn = jax, lax, jnp, gmm_fn
         devs = list(devices) if devices is not None else list(jax.devices())
@@ -173,6 +178,9 @@ class Qwen38SpmdPrefill:
             head_dim=int(cfg.head_dim), indexer_n_heads=int(cfg.indexer_n_heads), indexer_head_dim=int(cfg.indexer_head_dim),
             indexer_compress_ratio=c_rat, indexer_block_topk=int(cfg.indexer_block_topk),
             page_tokens=self._page_tokens, p_max=p_max_val, sm_scale=float(cfg.head_dim) ** -0.5,
+            gather_max_pages=int(self._opt_flags.qsa_gather_max_pages),
+            qsa_kernel=self._opt_flags.qsa_kernel,
+            cp_attn_overlap=bool(self._opt_flags.cp_attn_overlap),
         )
         raw_bks = tuple(sorted({int(b) for b in spmd_cfg.prefill_token_buckets if int(b) > 0}))
         self._q_buckets = raw_bks if raw_bks else DEFAULT_PREFILL_Q_BUCKETS
@@ -275,6 +283,7 @@ class Qwen38SpmdPrefill:
         sc = build_spmd_scan_weights(
             self.cfg, self._layers, self._mixer, jax=self._jax, lax=self._lax, jnp=self._jnp, mesh=self._mesh,
             cp_sz=self._cp_sz, tp_sz=self._tp_sz, ep_sz=self._ep_sz, P=self._P, ep_axes=("cp", "tp"), dense_fp8_weights=dense_fp8,
+            include_shared_local=(self._is_tp_sp and self._opt_flags.shared_expert_mode == "local_replicated"),
         )
         sc.embed_bf16 = self._embed_bf16
         self.weights._spmd_scan_cache = sc
@@ -291,6 +300,9 @@ class Qwen38SpmdPrefill:
                 indexer_head_dim=int(self.cfg.indexer_head_dim), indexer_compress_ratio=c_rat,
                 indexer_block_topk=int(self.cfg.indexer_block_topk), page_tokens=self._page_tokens,
                 p_max=new_p, sm_scale=float(self.cfg.head_dim) ** -0.5,
+                gather_max_pages=int(self._opt_flags.qsa_gather_max_pages),
+                qsa_kernel=self._opt_flags.qsa_kernel,
+                cp_attn_overlap=bool(self._opt_flags.cp_attn_overlap),
             )
             if new_p > self._contract.p_max:
                 self._contract = build_prefill_contract_spec(
@@ -314,7 +326,9 @@ class Qwen38SpmdPrefill:
         self.join_pending_commit()
 
     def _get_embed_fn(self, t_pad: int) -> Tuple[Tuple[Any, ...], Any]:
-        key = ("prefill", "embed", int(t_pad))
+        fkey = self._opt_flags.graph_key()
+        use_mp = bool(self._opt_flags.meta_pack)
+        key = ("prefill", "embed", int(t_pad)) + fkey
 
         def _build() -> Any:
             jax, jnp, lax, cfg, P, cp_sz = self._jax, self._jnp, self._lax, self.cfg, self._P, self._cp_sz
@@ -324,6 +338,30 @@ class Qwen38SpmdPrefill:
             sh_t = P(pool_ax, None) if pool_ax else P()
             emb_sp = P("tp", None) if is_tp_sp else P()
             cpm_sp = qsa_ops.QsaCpMeta(P(), P(), P(), P(), P(), P("cp", None), P("cp", None), P(), P(), P(), P(), P(), P(), P(), P("cp")) if cp_sz > 1 else ()
+
+            if use_mp:
+                lay = prefill_meta_pack.build_meta_layout(int(t_pad), int(self._s_max), int(self._p_max))
+                t_loc = int(t_pad) // max(1, int(self._pool_n))
+
+                def _core_packed(packed: Any, mm_e: Any, emb: Any) -> Tuple[Any, ...]:
+                    rk = lax.axis_index(pool_ax) if pool_ax else jnp.int32(0)
+                    mv = prefill_meta_pack.unpack_meta_device(jnp, lax, lay, packed, rank=rk, t_loc=t_loc)
+                    emb_ids = mv.ids_all if is_tp_sp else mv.ids
+                    if is_tp_sp:
+                        x = tp_dense_sharding.tp_sp_embed_lookup(jnp, lax, emb, emb_ids, lax.axis_index("tp"), vloc, "tp")
+                    else:
+                        x = emb[jnp.clip(emb_ids.reshape(-1), 0, max(1, int(emb.shape[0])) - 1)]
+                    x = jnp.where(mv.mm_mask.reshape(-1)[:, None], mm_e.reshape(-1, int(cfg.hidden_size)).astype(x.dtype), x)
+                    h = jnp.concatenate([x] * cfg.hc_count, -1).astype(jnp.float32)
+                    cpm = () if cp_sz <= 1 else qsa_ops._build_cp_meta(jnp, lax, cfg, mv.pos, mv.seq_ids, mv.valid, mv.seq_start, cp_axis="cp", cp_size=cp_sz, rope_pos_l=mv.rp_t3.reshape(-1, 3).T)
+                    return (
+                        h, cpm, mv.pos, mv.rp_t3, mv.seq_ids, mv.valid, mv.seq_start,
+                        mv.pos_all, mv.seq_all, mv.val_all, mv.rp_all_t3,
+                        mv.pt_arr, mv.kv_lens, mv.ob0_arr, mv.c_scal, mv.tr_i32, mv.sts_all, mv.slots_arr, mv.lt_arr,
+                    )
+
+                out_sp = (sh_t, cpm_sp, sh_1, sh_t, sh_1, sh_1, sh_1, P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P())
+                return spmd_mesh.shard_map_compat(jax, _core_packed, mesh=self._mesh, in_specs=(P(), sh_t, emb_sp), out_specs=out_sp)
 
             def _core(ids: Any, pos: Any, rp_t3: Any, sids: Any, val: Any, sts: Any, mm_e: Any, mm_m: Any, emb: Any) -> Tuple[Any, Any]:
                 pos, sids, val, sts = (x.reshape(-1) for x in (pos, sids, val, sts))
@@ -348,14 +386,17 @@ class Qwen38SpmdPrefill:
         nb_pad: int, scan_k: int = 1,
     ) -> Tuple[Tuple[Any, ...], Any]:
         sk = int(scan_k)
-        key = ("prefill" if sk <= 1 else ("prefill_scan", sk), sig, int(t_pad), int(nb_pad))
+        key = ("prefill" if sk <= 1 else ("prefill_scan", sk), sig, int(t_pad), int(nb_pad)) + self._opt_flags.graph_key()
 
         def _build() -> Any:
             jax, jnp, lax, cfg, P, sc = self._jax, self._jnp, self._lax, self.cfg, self._P, self._scan_pack
             cp_sz, tp_sz, ep_sz, gmm_fn = self._cp_sz, self._tp_sz, self._ep_sz, self._gmm_fn
             ep_ax, c_ep = ("cp" if cp_sz > 1 else "tp"), set(sc.c_ep_set)
             pool_ax, is_tp_sp, slot_meta = self._pool_ax, self._is_tp_sp, self._slot_meta
-            qsa_cfg = self._qsa_cfg
+            qsa_cfg, flags = self._qsa_cfg, self._opt_flags
+            hc_impl, ag_payload, tp_ov = flags.hc_impl, flags.ag_payload, int(flags.tp_overlap_chunks)
+            gdn_cond = bool(flags.gdn_state_cond)
+            use_local_shared = bool(is_tp_sp and flags.shared_expert_mode == "local_replicated")
             c_rb, g_rb, q_rb, p_rb, np_ = sc.c_rb, sc.g_rb, sc.q_rb, sc.p_rb, int(sc.n_ple)
             sh_1 = P(pool_ax) if pool_ax else P()
             sh_t = P(pool_ax, None) if pool_ax else P()
@@ -398,17 +439,32 @@ class Qwen38SpmdPrefill:
                             )
                             hc = (hc + inj).astype(jnp.float32)
                             ple_out = (pool_sharding.sharded_slot_write(jnp, ple_p, pcf.astype(ple_p.dtype), w_slots, rk, slot_meta),)
-                        mx, ia = hyper_conn.hc_before_bf16(jnp, lax, hc, ahc, cfg.hidden_size, cfg.hc_count)
+                        mx, ia = hyper_conn.hc_before_bf16(jnp, lax, hc, ahc, cfg.hidden_size, cfg.hc_count, impl=hc_impl)
                         if gdn_on:
                             gc_p, gr_p = st_j[s_off], st_j[s_off + 1]
-                            init_gc = pool_sharding.sharded_slot_read(jnp, lax, gc_p, sl0, rk, slot_meta, pool_ax)
-                            init_gr = pool_sharding.sharded_slot_read(jnp, lax, gr_p, sl0, rk, slot_meta, pool_ax)
+                            if gdn_cond:
+                                init_gc = lax.cond(
+                                    is_cont,
+                                    lambda _: pool_sharding.sharded_slot_read(jnp, lax, gc_p, sl0, rk, slot_meta, pool_ax),
+                                    lambda _: jnp.zeros(tuple(int(d) for d in gc_p.shape[1:]), gc_p.dtype),
+                                    None,
+                                )
+                                init_gr = lax.cond(
+                                    is_cont,
+                                    lambda _: pool_sharding.sharded_slot_read(jnp, lax, gr_p, sl0, rk, slot_meta, pool_ax),
+                                    lambda _: jnp.zeros(tuple(int(d) for d in gr_p.shape[1:]), gr_p.dtype),
+                                    None,
+                                )
+                            else:
+                                init_gc = pool_sharding.sharded_slot_read(jnp, lax, gc_p, sl0, rk, slot_meta, pool_ax)
+                                init_gr = pool_sharding.sharded_slot_read(jnp, lax, gr_p, sl0, rk, slot_meta, pool_ax)
                             ao, gcn, grn, _, _ = _gdn_spmd_forward(
                                 jax, jnp, lax, cfg, g_rb(wa), mx, (val_all if is_tp_sp else valid), (sts_all if is_tp_sp else seq_start),
                                 cp_sz=cp_sz, tp_sz=tp_sz, rank=rk, fp8_g=wf8a,
                                 seq_ids=(seq_all if is_tp_sp else seq_ids), init_conv=init_gc, init_rec=init_gr, has_init=is_cont,
                                 tap_stride_chunks=None, tap_token_stride=0,
                                 sharded_taps=True, s_max=s_max, n_seq_i32=n_seq_arg,
+                                ag_payload=ag_payload, tp_overlap_chunks=tp_ov,
                             )
                             if cp_sz > 1 and cpm is not None:
                                 if s_max <= 1:
@@ -435,19 +491,29 @@ class Qwen38SpmdPrefill:
                                 tp_axis=("tp" if is_tp_sp else None), tp_size=tp_sz,
                                 pool_rk=rk, slot_meta=slot_meta, nb_pad=nb_pad, fp8_q=wf8a, cp_meta=cpm,
                                 ring_tap_tok=None, n_seq_i32=n_seq_arg,
+                                ag_payload=ag_payload, tp_overlap_chunks=tp_ov,
                             )
                             ao, qk_n, qv_n, qif_n, qis_n, qib_n, ring_n = qres[:7]
                             qr_n = pool_sharding.sharded_slot_write(jnp, qr_p, ring_n.astype(qr_p.dtype), w_slots, rk, slot_meta)
                             st_upd = ple_out + (qk_n, qv_n, qif_n, qis_n, qib_n, qr_n)
-                        hc = hyper_conn.hc_combine_bf16(jnp, hc, ao, ia)
-                        mxm, im = hyper_conn.hc_before_bf16(jnp, lax, hc, mhc, cfg.hidden_size, cfg.hc_count)
+                        hc = hyper_conn.hc_combine_bf16(jnp, hc, ao, ia, impl=hc_impl)
+                        mxm, im = hyper_conn.hc_before_bf16(jnp, lax, hc, mhc, cfg.hidden_size, cfg.hc_count, impl=hc_impl)
+                        sh_loc_pk = None
+                        tp_sgu, tp_sdn = _f8_pair_1l(wf8c, 0), _f8_pair_1l(wf8c, 1)
+                        if use_local_shared and len(wf8c) >= 6:
+                            if len(wf8c) >= 12:
+                                sh_loc_pk = shared_expert_local.SharedExpertPack(*wf8c[6:12])
+                            else:
+                                tp_sgu = tp_sdn = None
+                                sh_loc_pk = shared_expert_local.SharedExpertPack(*wf8c[:6])
                         moe_o = moe_forward_qwen38(
                             jax, jnp, lax, cfg, mw.gate, mw.shared, mw.shared_gate, bl.w13_q, bl.w2_q, bl.w13_scale, bl.w2_scale, mxm,
                             ep_axis=ep_ax, ep_size=ep_sz, sharded_tokens=(cp_sz > 1 or tp_sz > 1), gmm_fn=gmm_fn,
-                            fp8_sgu=_f8_pair_1l(wf8c, 0), fp8_sdn=_f8_pair_1l(wf8c, 1), quant_mode=bl.quant_mode, phase="prefill",
+                            fp8_sgu=tp_sgu, fp8_sdn=tp_sdn, quant_mode=bl.quant_mode, phase="prefill",
                             tp_axis=("tp" if is_tp_sp else None), tp_size=tp_sz,
+                            shared_local=sh_loc_pk, tp_overlap_chunks=tp_ov,
                         )
-                        hc = hyper_conn.hc_combine_bf16(jnp, hc, moe_o, im)
+                        hc = hyper_conn.hc_combine_bf16(jnp, hc, moe_o, im, impl=hc_impl)
                         out_st.append(st_upd)
                     return hc, tuple(out_st)
 
@@ -468,7 +534,7 @@ class Qwen38SpmdPrefill:
         self, t_pad: int, capture_aux: bool, last_only: bool, last_only_sample: Optional[bool] = None,
     ) -> Tuple[Tuple[Any, ...], Any]:
         sample_last = bool(last_only_sample) if (capture_aux and last_only_sample is not None) else (bool(last_only) and not bool(capture_aux))
-        key: Tuple[Any, ...] = ("prefill", "final_norm", int(t_pad), bool(capture_aux), bool(sample_last))
+        key: Tuple[Any, ...] = ("prefill", "final_norm", int(t_pad), bool(capture_aux), bool(sample_last)) + self._opt_flags.graph_key()
 
         def _build() -> Any:
             jax, jnp, lax, cfg, P, m_rb = self._jax, self._jnp, self._lax, self.cfg, self._P, self._scan_pack.m_rb
@@ -519,12 +585,13 @@ class Qwen38SpmdPrefill:
             else:
                 st.qsa_k[idx], st.qsa_v[idx], st.indexer_fp8[idx], st.indexer_scale[idx], st.indexer[idx], st.ring[idx] = sj[off : off + 6]
 
-    def _prepare_ple(self, batch: Any, t_pad: int, slots: Sequence[int]) -> Any:
+    def _prepare_ple(self, batch: Any, t_pad: int, slots: Sequence[int], *, ple_toks: Any = None) -> Any:
         if not (self._ple_layers and self._ple_dev_shards):
             return _prepare_ple_host(self, batch, t_pad, slots)
         np = _np()
         jax, jnp, tr, n_ple = self._jax, self._jnp, len(batch.token_ids), len(self._ple_layers)
-        ple_toks = ple_batch_token_ids(batch, self.cfg.eos_token_id)
+        if ple_toks is None:
+            ple_toks = ple_batch_token_ids(batch, self.cfg.eos_token_id)
         _pfx = self.store.resolve_ple_prefix
         n_h = self._layers[self._ple_layers[0]].ple_lookup.n_heads if "n_heads" in dir(self._layers[self._ple_layers[0]].ple_lookup) else max(1, int(self.cfg.ngram_size) - 1) * int(self.cfg.heads_per_ngram)
         hids_np = np.zeros((n_ple, t_pad, n_h), dtype=np.int32)
@@ -568,127 +635,16 @@ class Qwen38SpmdPrefill:
         self, batch: Any, slots: Sequence[int], *, capture_aux: bool = False, last_only: bool = False,
         last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True, _is_warmup: bool = False,
     ) -> Any:
-        np = _np()
-        if len(batch.seq_lens) > 1:
-            groups: List[List[int]] = []
-            cur_pack: List[int] = []
-            cur_toks = 0
-            for s in range(len(batch.seq_lens)):
-                lo, hi = int(batch.cu_q[s]), int(batch.cu_q[s + 1])
-                q_s, prev_s = hi - lo, int(batch.seq_lens[s])
-                if self._s_max > 1 and prev_s == 0 and q_s <= self._q_chunk:
-                    if cur_pack and (len(cur_pack) >= self._s_max or cur_toks + q_s > self._q_chunk):
-                        groups.append(cur_pack)
-                        cur_pack, cur_toks = [], 0
-                    cur_pack.append(s)
-                    cur_toks += q_s
-                else:
-                    if cur_pack:
-                        groups.append(cur_pack)
-                        cur_pack, cur_toks = [], 0
-                    groups.append([s])
-            if cur_pack:
-                groups.append(cur_pack)
-            outs = []
-            out_rows_meta: List[Tuple[int, int]] = []
-            for idxs in groups:
-                slices = [(int(batch.cu_q[s]), int(batch.cu_q[s + 1])) for s in idxs]
-                mm_f = slice_batch_mm_fields(batch, slices)
-                if len(idxs) == 1:
-                    s0, (lo, hi) = idxs[0], slices[0]
-                    sub = SegmentBatch(
-                        batch.token_ids[lo:hi], batch.positions[lo:hi], (batch.seq_lens[s0],), (hi - lo,),
-                        (0, hi - lo), (batch.block_tables[s0],), batch.mode, batch.prefill_chunk_override,
-                        rope_positions=mm_f.rope_positions, mm_features=mm_f.mm_features,
-                        mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
-                        mm_extra_input=mm_f.mm_extra_input,
-                    )
-                    outs.append(self.forward(sub, [slots[s0]], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup))
-                else:
-                    toks_p = tuple(t for lo, hi in slices for t in batch.token_ids[lo:hi])
-                    pos_p = tuple(p for lo, hi in slices for p in batch.positions[lo:hi])
-                    ql_p = tuple(hi - lo for lo, hi in slices)
-                    cu_p = [0]
-                    for qv in ql_p:
-                        cu_p.append(cu_p[-1] + qv)
-                    sub = SegmentBatch(
-                        toks_p, pos_p, tuple(0 for _ in idxs), ql_p, tuple(cu_p),
-                        tuple(batch.block_tables[s] for s in idxs), batch.mode, batch.prefill_chunk_override,
-                        rope_positions=mm_f.rope_positions, mm_features=mm_f.mm_features,
-                        mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
-                        mm_extra_input=mm_f.mm_extra_input,
-                    )
-                    outs.append(self._forward_single(sub, [slots[s] for s in idxs], capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup))
-                n_tok_g = sum(hi - lo for lo, hi in slices)
-                s_rows = len(idxs) if ((last_only and not capture_aux) or (capture_aux and last_only_sample)) else n_tok_g
-                out_rows_meta.append((s_rows, n_tok_g))
-            if len(outs) == 1:
-                return outs[0]
-            if return_device and not crop_device:
-                if capture_aux:
-                    hf = async_chain.ChunkedTensorFuture([(o[0], (0, sr)) for o, (sr, _) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hidden_size))
-                    af = async_chain.ChunkedTensorFuture([(o[1], (0, ar)) for o, (_, ar) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hc_dim))
-                    return hf, af
-                return async_chain.ChunkedTensorFuture([(o, (0, sr)) for o, (sr, _) in zip(outs, out_rows_meta)], hidden_size=int(self.cfg.hidden_size))
-            if capture_aux:
-                h_l = [o[0] for o in outs]
-                a_l = [o[1] for o in outs]
-                cat_h = np.concatenate if type(h_l[0]) is np.ndarray else self._jnp.concatenate
-                cat_a = np.concatenate if type(a_l[0]) is np.ndarray else self._jnp.concatenate
-                return cat_h(h_l, 0), cat_a(a_l, 0)
-            cat_o = np.concatenate if type(outs[0]) is np.ndarray else self._jnp.concatenate
-            return cat_o(outs, 0)
-        tr = len(batch.token_ids)
-        if tr > self._q_chunk:
-            sl0, prev0, bt0 = int(slots[0]), int(batch.seq_lens[0]), batch.block_tables[0]
-            last_out = None
-            chunks = []
-            chunk_lens: List[int] = []
-            for lo in range(0, tr, self._q_chunk):
-                hi = min(tr, lo + self._q_chunk)
-                mm_f = slice_batch_mm_fields(batch, [(lo, hi)])
-                sub = SegmentBatch(
-                    batch.token_ids[lo:hi], batch.positions[lo:hi], (prev0 + lo,), (hi - lo,),
-                    (0, hi - lo), (bt0,), batch.mode, batch.prefill_chunk_override,
-                    rope_positions=mm_f.rope_positions, mm_features=mm_f.mm_features,
-                    mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
-                    mm_extra_input=mm_f.mm_extra_input,
-                )
-                is_last = hi == tr
-                res = self._forward_single(
-                    sub, sl0, capture_aux=capture_aux, last_only=(last_only and not capture_aux and is_last),
-                    last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup,
-                )
-                if last_only and not capture_aux:
-                    last_out = res
-                else:
-                    chunks.append(res)
-                    chunk_lens.append(hi - lo)
-            if last_only and not capture_aux:
-                return last_out
-            if return_device and not crop_device:
-                if capture_aux:
-                    af = async_chain.ChunkedTensorFuture([(o[1], (0, cl)) for o, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hc_dim))
-                    if last_only_sample:
-                        return chunks[-1][0], af
-                    hf = async_chain.ChunkedTensorFuture([(o[0], (0, cl)) for o, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hidden_size))
-                    return hf, af
-                return async_chain.ChunkedTensorFuture([(c, (0, cl)) for c, cl in zip(chunks, chunk_lens)], hidden_size=int(self.cfg.hidden_size))
-            if capture_aux:
-                h_parts = [o[0] for o in chunks]
-                a_parts = [o[1] for o in chunks]
-                cat_a = np.concatenate if type(a_parts[0]) is np.ndarray else self._jnp.concatenate
-                if last_only_sample:
-                    return h_parts[-1], cat_a(a_parts, 0)
-                cat_h = np.concatenate if type(h_parts[0]) is np.ndarray else self._jnp.concatenate
-                return cat_h(h_parts, 0), cat_a(a_parts, 0)
-            cat_c = np.concatenate if type(chunks[0]) is np.ndarray else self._jnp.concatenate
-            return cat_c(chunks, 0)
-        return self._forward_single(batch, int(slots[0]), capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample, return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup)
+        return prefill_chunking.run_prefill_forward(
+            self, batch, slots, capture_aux=capture_aux, last_only=last_only, last_only_sample=last_only_sample,
+            return_device=return_device, crop_device=crop_device, _is_warmup=_is_warmup,
+            chunk_plan=self._opt_flags.chunk_plan, chunk_cost_table=self._chunk_cost_table,
+        )
 
     def _forward_single(
         self, batch: Any, sls: Any, *, capture_aux: bool = False, last_only: bool = False,
-        last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True, _is_warmup: bool = False,
+        last_only_sample: Optional[bool] = None, return_device: bool = False, crop_device: bool = True,
+        _is_warmup: bool = False, forced_t_pad: Optional[int] = None,
     ) -> Any:
         last_only = bool(last_only) and not bool(capture_aux)
         sample_last = bool(last_only_sample) if (capture_aux and last_only_sample is not None) else last_only
@@ -697,7 +653,7 @@ class Qwen38SpmdPrefill:
         n_seq = len(batch.seq_lens)
         sl0, prev = sl_list[0], int(batch.seq_lens[0])
         tr = len(batch.token_ids)
-        t_pad = self._bucket_for(tr)
+        t_pad = int(forced_t_pad) if forced_t_pad is not None else self._bucket_for(tr)
         ids, pos, sids = np.zeros(t_pad, np.int32), np.zeros(t_pad, np.int32), np.zeros(t_pad, np.int32)
         rp_3t, val, sts = np.zeros((3, t_pad), np.int32), np.zeros(t_pad, bool), np.zeros(t_pad, bool)
         ids[:tr] = np.clip(np.asarray(batch.token_ids, np.int64), 0, max(1, int(cfg.vocab_size)) - 1).astype(np.int32)
@@ -723,36 +679,51 @@ class Qwen38SpmdPrefill:
                 pt_np[s, :n_pg] = np.asarray(tabs[:n_pg], dtype=np.int32)
             kv_np[s] = prev_s + qs
         put_r = lambda a: spmd_mesh.put_host_array_to_global_sharding(jax, a, a.shape, self._sharding_repl)
-        ids_d = put_r(ids) if self._is_tp_sp else spmd_mesh.put_host_array_to_global_sharding(jax, ids, ids.shape, self._sharding_1d)
-        pos_d, sids_d, val_d, sts_d = (spmd_mesh.put_host_array_to_global_sharding(jax, a, a.shape, self._sharding_1d) for a in (pos, sids, val, sts))
         rp_t3 = np.ascontiguousarray(rp_3t.T)
-        rp_t3_d = spmd_mesh.put_host_array_to_global_sharding(jax, rp_t3, rp_t3.shape, self._sharding_tok)
-        pos_all_d, sids_all_d, val_all_d, sts_all_d, rp_all_d = put_r(pos), put_r(sids), put_r(val), put_r(sts), put_r(rp_t3)
-        if batch.mm_features:
-            mm_emb_np, mm_mask_np = multimodal.scatter_mm_slices_np(batch.mm_features, batch.mm_feature_locs, (t_pad,), int(cfg.hidden_size), [(0, tr, (0,))])
-            mm_emb_d = spmd_mesh.put_host_array_to_global_sharding(jax, mm_emb_np, mm_emb_np.shape, self._sharding_tok)
-            mm_mask_d = spmd_mesh.put_host_array_to_global_sharding(jax, mm_mask_np, mm_mask_np.shape, self._sharding_1d)
-        else:
-            mm_emb_d, mm_mask_d = self._zero_mm(t_pad)
-
         c_rat = max(1, int(cfg.indexer_compress_ratio))
         nb_pad = (t_pad // c_rat) + 1
         slots_np = np.full((self._s_max,), -1, dtype=np.int32)
         slots_np[:n_seq] = np.asarray(sl_list, dtype=np.int32)
-        scal_d, slots_d = put_r(np.asarray([sl0, prev, n_seq], np.int32)), put_r(slots_np)
-        pt_d, kv_d, ob0_d, tr_d = put_r(pt_np), put_r(kv_np), put_r(np.asarray(rp_ob0, np.int32).reshape(3)), put_r(np.asarray(tr, np.int32))
+        ob0_np = np.asarray(rp_ob0, np.int32).reshape(3)
+        scal_np = np.asarray([sl0, prev, n_seq], np.int32)
+        use_mp = bool(self._opt_flags.meta_pack)
+        if batch.mm_features:
+            mm_emb_np, mm_mask_np = multimodal.scatter_mm_slices_np(batch.mm_features, batch.mm_feature_locs, (t_pad,), int(cfg.hidden_size), [(0, tr, (0,))])
+            mm_emb_d = spmd_mesh.put_host_array_to_global_sharding(jax, mm_emb_np, mm_emb_np.shape, self._sharding_tok)
+            mm_mask_d = None if use_mp else spmd_mesh.put_host_array_to_global_sharding(jax, mm_mask_np, mm_mask_np.shape, self._sharding_1d)
+        else:
+            mm_mask_np = np.zeros((t_pad,), bool)
+            mm_emb_d, mm_mask_d = self._zero_mm(t_pad)
+        if use_mp:
+            lay = prefill_meta_pack.build_meta_layout(t_pad, self._s_max, self._p_max)
+            packed_np = prefill_meta_pack.pack_meta_host(
+                np, lay, {
+                    "ids": ids, "pos": pos, "rp_t3": rp_t3, "seq_ids": sids, "valid": val,
+                    "seq_start": sts, "mm_mask": mm_mask_np, "pt_arr": pt_np, "kv_lens": kv_np,
+                    "ob0_arr": ob0_np, "c_scal": scal_np, "tr_i32": tr, "slots_arr": slots_np, "lt_arr": lt_np,
+                },
+            )
+            packed_d = put_r(packed_np)
+        else:
+            ids_d = put_r(ids) if self._is_tp_sp else spmd_mesh.put_host_array_to_global_sharding(jax, ids, ids.shape, self._sharding_1d)
+            pos_d, sids_d, val_d, sts_d = (spmd_mesh.put_host_array_to_global_sharding(jax, a, a.shape, self._sharding_1d) for a in (pos, sids, val, sts))
+            rp_t3_d = spmd_mesh.put_host_array_to_global_sharding(jax, rp_t3, rp_t3.shape, self._sharding_tok)
+            pos_all_d, sids_all_d, val_all_d, sts_all_d, rp_all_d = put_r(pos), put_r(sids), put_r(val), put_r(sts), put_r(rp_t3)
+            scal_d, slots_d = put_r(scal_np), put_r(slots_np)
+            pt_d, kv_d, ob0_d, tr_d = put_r(pt_np), put_r(kv_np), put_r(ob0_np), put_r(np.asarray(tr, np.int32))
         self._contract.validate_step_bounds(t_pad=t_pad, n_seq=n_seq, p_pages=self._p_max)
 
         ple_on_tpu = bool(self._ple_layers and self._ple_dev_shards)
+        fkey = self._opt_flags.graph_key()
         if self._assert_no_runtime_compile:
-            grp_keys = [("prefill", g.sig, int(t_pad), int(nb_pad)) for g in (self._head_groups + self._tail_groups)]
+            grp_keys = [("prefill", g.sig, int(t_pad), int(nb_pad)) + fkey for g in (self._head_groups + self._tail_groups)]
             if self._scan_groups:
-                grp_keys.append((("prefill_scan", len(self._scan_groups)), self._scan_groups[0].sig, int(t_pad), int(nb_pad)))
+                grp_keys.append((("prefill_scan", len(self._scan_groups)), self._scan_groups[0].sig, int(t_pad), int(nb_pad)) + fkey)
             need_keys: List[Tuple[Any, ...]] = (
-                [("prefill", "embed", int(t_pad))]
+                [("prefill", "embed", int(t_pad)) + fkey]
                 + ([("prefill", "ple_lookup", int(t_pad))] if ple_on_tpu else [])
                 + grp_keys
-                + [("prefill", "final_norm", int(t_pad), bool(capture_aux), bool(sample_last))]
+                + [("prefill", "final_norm", int(t_pad), bool(capture_aux), bool(sample_last)) + fkey]
             )
             for nk in need_keys:
                 if nk not in self._layer_exec._jitted:
@@ -763,14 +734,23 @@ class Qwen38SpmdPrefill:
                     if gk not in self._layer_exec._compiled or (b_tag is not None and b_tag != "tpu"):
                         raise SpmdPrefillError(f"runtime compile forbidden after warmup: uncompiled {gk!r}")
 
+        ple_toks = ple_batch_token_ids(batch, cfg.eos_token_id)
         use_guard = bool(self._guard_armed and self._assert_no_runtime_compile and not _is_warmup)
         guard_ctx: Any = self._recompile_guard if use_guard else contextlib.nullcontext()
         with guard_ctx:
-            ple_d = self._prepare_ple(batch, t_pad, sl_list)
+            ple_d = self._prepare_ple(batch, t_pad, sl_list, ple_toks=ple_toks)
             ek, _ = self._get_embed_fn(t_pad)
             emb_w = self._embed_tp if self._is_tp_sp else self._embed_bf16
-            eh = (ids_d, pos_d, rp_t3_d, sids_d, val_d, sts_d, mm_emb_d, mm_mask_d)
-            h, cpm_t = self._layer_exec.call_executable(ek, eh + (emb_w,), aot_head=eh, aot_stable=emb_w, aot_tail=())
+            if use_mp:
+                eh_mp = (packed_d, mm_emb_d)
+                (
+                    h, cpm_t, pos_d, rp_t3_d, sids_d, val_d, sts_d,
+                    pos_all_d, sids_all_d, val_all_d, rp_all_d,
+                    pt_d, kv_d, ob0_d, scal_d, tr_d, sts_all_d, slots_d, lt_d,
+                ) = self._layer_exec.call_executable(ek, eh_mp + (emb_w,), aot_head=eh_mp, aot_stable=emb_w, aot_tail=())
+            else:
+                eh = (ids_d, pos_d, rp_t3_d, sids_d, val_d, sts_d, mm_emb_d, mm_mask_d)
+                h, cpm_t = self._layer_exec.call_executable(ek, eh + (emb_w,), aot_head=eh, aot_stable=emb_w, aot_tail=())
 
             def _verify_donated(gk_v: Any, st_tree: Any, g_args: Any) -> None:
                 if gk_v not in self._verified_donated_groups:
@@ -807,14 +787,14 @@ class Qwen38SpmdPrefill:
             if self._tail_groups:
                 h = _run_unrolled(self._tail_groups, self._grp_slot_meta[nh:], h)
 
-            lt_d = put_r(lt_np)
+            if not use_mp:
+                lt_d = put_r(lt_np)
             fk, _ = self._get_final_fn(t_pad, capture_aux, last_only, last_only_sample=last_only_sample)
             m_flat = self._scan_pack.m_flat
             smp, aux = self._layer_exec.call_executable(fk, (h, m_flat, lt_d), aot_head=(h,), aot_stable=m_flat, aot_tail=(lt_d,))
         if use_guard:
             self._guard_steps += 1
             self._last_guard_report = self._recompile_guard.report
-        ple_toks = ple_batch_token_ids(batch, cfg.eos_token_id)
         for s in range(n_seq):
             lo, hi, sl_s = int(batch.cu_q[s]), int(batch.cu_q[s + 1]), sl_list[s]
             st.advance_seq_rope_state(batch, s, sl_s, rp_3t[:, lo:hi], compress_ratio=c_rat)

@@ -30,7 +30,10 @@ from .config import (
     engine_gate_enabled, infer_positions, jax_trunk_config, mtp_draft_jit_config, normalize_glm53_tag,
     resolve_hack_layer_num, resolve_mtp_verify_width, validate_moe_router_dtype,
 )
+from .decode_contracts import Glm53DecodeTuning, resolve_decode_tuning
 from .exec_spmd import _i32_wire, attach_spmd_controller, run_stage_rotate_forward
+from .futures import _Glm53AsyncFuture, _Glm53SampledAsyncFuture, _expand_last_u16, _hidden_only_device_get
+from rtp_llm.tpu.worker.modules.base.head_ops import make_sharded_head
 from .mtp_draft import _unpermute_hiddens, wire_mtp_draft_jit
 from .spec_2graph_ops import maybe_create_glm53_two_graph_coordinator
 from .types import Glm53LayerJaxWeights, Glm53StageTopWeights
@@ -45,77 +48,6 @@ def _resolve_rope_layout(cfg: Mapping[str, Any], geom: Glm53Geometry) -> Optiona
 
     rc = rp64.rope_cache_plan(int(geom.rope), PAGE_SIZE, env={rp64.ROPE_PACKED64_ENV: "1"})
     return RopeLayoutPlan(rc.form, rc.token_bytes, rc.tokens_per_row, rc.rows_per_page)
-
-
-def _expand_last_u16(h_u16: Any, lt_idx: Optional[Sequence[int]], total_tokens: int) -> Any:
-    if lt_idx and int(total_tokens) > (n_lt := len(lt_idx)) and int(h_u16.shape[0]) == n_lt:
-        import numpy as np
-
-        exp = np.zeros((int(total_tokens), int(h_u16.shape[1])), np.uint16)
-        exp[np.asarray(lt_idx, np.int64)] = h_u16
-        return exp
-    return h_u16
-
-
-def _hidden_only_device_get(fut: Any, lt_idx: Optional[Sequence[int]]) -> Any:
-    with fut._lock:
-        if fut._cached_hidden is not None:
-            return fut._cached_hidden
-    host_h = bf16_wire.as_bf16_u16(fut._hidden_fut.device_get())
-    if lt_idx and int(host_h.shape[0]) > len(lt_idx):
-        host_h = host_h[: len(lt_idx)]
-    with fut._lock:
-        fut._cached_hidden = host_h
-        return host_h
-
-
-class _Glm53AsyncFuture(async_chain.MultiTensorFuture):
-    """Defers finite-probe read to async fetch so submit/dispatch performs 0 host syncs."""
-
-    def __init__(self, hidden: Any, aux: Any, probe: Any, *, skip_aux_wire: bool = False, lt_idx: Optional[Sequence[int]] = None, total_tokens: int = 0) -> None:
-        super().__init__(hidden, aux)
-        self._probe, self._skip_aux_wire = probe, bool(skip_aux_wire)
-        self._lt_idx, self._total_tokens = (list(lt_idx) if lt_idx else None), int(total_tokens)
-
-    def aux_wire(self, total_tokens: int) -> Any:
-        return None if self._skip_aux_wire else super().aux_wire(total_tokens)
-
-    def device_get(self) -> Any:
-        import numpy as np
-
-        raw_h = _hidden_only_device_get(self, self._lt_idx) if self._skip_aux_wire else super().device_get()
-        h_u16 = _expand_last_u16(raw_h, self._lt_idx, self._total_tokens) if self._skip_aux_wire else raw_h
-        if self._probe is not None and not bool(np.asarray(async_chain.async_d2h_get(self._probe)).all()):
-            raise ValueError("Non-finite hidden_states produced in Glm53SpmdTrunkController")
-        return h_u16
-
-
-class _Glm53SampledAsyncFuture(runner_base.SampledOutputFuture):
-    """SampledOutputFuture preserving deferred finite-probe check on fetch."""
-
-    def __init__(self, hidden: Any, aux: Any = None, *, probe: Any = None, lt_idx: Optional[Sequence[int]] = None, total_tokens: int = 0, **kw: Any) -> None:
-        super().__init__(hidden, aux, **kw)
-        self._probe, self._probe_ok = probe, False
-        self._lt_idx, self._total_tokens = (list(lt_idx) if lt_idx else None), int(total_tokens)
-
-    def _check_probe(self) -> None:
-        if self._probe is not None and not self._probe_ok:
-            import numpy as np
-
-            if not bool(np.asarray(async_chain.async_d2h_get(self._probe)).all()):
-                raise ValueError("Non-finite hidden_states produced in Glm53SpmdTrunkController")
-            self._probe_ok = True
-
-    def device_get(self) -> Any:
-        h_u16 = _hidden_only_device_get(self, self._lt_idx) if self._skip_aux_wire else super().device_get()
-        if self._skip_aux_wire and self._lt_idx:
-            h_u16 = _expand_last_u16(h_u16, self._lt_idx, self._total_tokens)
-        self._check_probe()
-        return h_u16
-
-    def extra_keys(self) -> Dict[str, Any]:
-        self._check_probe()
-        return super().extra_keys()
 
 
 def _preload_tpu_trace_context() -> None:
@@ -152,6 +84,9 @@ class Glm53Runner(FixedRingRunnerMixin, mtp.MtpRunnerMixin, TpuSpmdRunner):
         self._ssot_idx: Optional[FixedBlockTableSSOT] = None
         self._two_graph_coord: Optional[Any] = None
         self._auto_hbm_budget: Optional[Dict[str, Any]] = None
+        self._decode_tuning: Glm53DecodeTuning = resolve_decode_tuning(config)
+        self._sharded_head_by_phase: Dict[str, Any] = {}
+        self._real_g1_by_hid: Dict[int, Tuple[Any, int, int, Any]] = {}
         self.p_max, self.s_max, self.t_max = _DEFAULT_BLOCKS, 64, 8192
 
     def _ensure_two_graph_coord(self) -> Any:
@@ -159,9 +94,22 @@ class Glm53Runner(FixedRingRunnerMixin, mtp.MtpRunnerMixin, TpuSpmdRunner):
             self._two_graph_coord = maybe_create_glm53_two_graph_coordinator(self)
         return self._two_graph_coord
 
+    def _ensure_sharded_head(self, phase: str, lm_head: Any) -> Any:
+        if phase in self._sharded_head_by_phase:
+            return self._sharded_head_by_phase[phase]
+        mesh = self._jax_trunk._meshes.for_phase(phase)
+        ep_ax = spmd_mesh.AXIS_DP if self._jax_trunk.plan.uses_dp else spmd_mesh.AXIS_EP
+        if ep_ax not in mesh.axis_names:
+            ep_ax = None
+        sh_head = make_sharded_head(lm_head, mesh, ep_ax, dtype=self._decode_tuning.head_dtype)
+        self._sharded_head_by_phase[phase] = sh_head
+        return sh_head
+
     def spec_accept_and_propose_submit(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         if (coord := self._ensure_two_graph_coord()) is None:
             raise RuntimeError("2-graph spec coordinator is not enabled")
+        if "maybe_adopt_from_chain" in dir(coord):
+            coord.maybe_adopt_from_chain(self, inputs)
         return coord.submit_graph2(inputs)
 
     def spec_accept_and_propose_fetch(self, handle: int, *, block: bool = True, timeout_ms: int = 30000) -> Dict[str, Any]:
@@ -517,6 +465,31 @@ class Glm53Runner(FixedRingRunnerMixin, mtp.MtpRunnerMixin, TpuSpmdRunner):
             if lm_head is None:
                 raise RuntimeError(f"Glm53Runner lm_head missing for phase={phase!r}")
             out_sh = self._rep_sharding(phase)
+            if self._decode_tuning.sharded_head:
+                from rtp_llm.tpu.worker.modules.base import sampling
+
+                sh_head = self._ensure_sharded_head(phase, lm_head)
+                is_jax_s = type(h_wire_dev).__module__.startswith(("jax", "jaxlib"))
+                is_compact_pf = mode == "prefill" and not need_all and not is_tv and total > n_seq > 0
+                eff_last_rows = (len(lt_idx) if lt_idx is not None else (total if is_tv else None))
+                sample_rows = int(eff_last_rows) if eff_last_rows is not None else (n_seq if is_compact_pf else (n_seq if int(h_wire_dev.shape[0]) == n_seq else total))
+                if is_jax_s and eff_last_rows is not None and int(h_wire_dev.shape[0]) > eff_last_rows:
+                    eff_last_rows = sampling._pick_bucket(max(1, eff_last_rows), sampling.DEFAULT_SAMPLE_BUCKETS)
+                sample_lm = runner_base.select_rows_for_lm_head(
+                    h_wire_dev, inputs, n_seq=n_seq, total_toks=total, cu_q=cu_h, mode=mode,
+                    last_only_rows=eff_last_rows, return_bucketed=(is_jax_s and is_compact_pf), out_sharding=out_sh,
+                )
+                want_sampled = bool(_mval(inputs, INPUT_RETURN_SAMPLED_TOKENS, False))
+                logits_out = None if want_sampled else sh_head.logits(sample_lm)
+                sampled_out = sh_head.greedy_tokens(sample_lm) if want_sampled else None
+                if mode == "decode" and not is_tv:
+                    self._update_future_tokens_decode(inputs, h_dev, n_seq, next_token_ids=sampled_out)
+                if is_tv and self._decode_tuning.real_2graph:
+                    g1_dev = sampled_out if (sampled_out is not None and self._decode_tuning.greedy_accept_fast) else (sh_head.greedy_tokens(sample_lm) if self._decode_tuning.greedy_accept_fast else (logits_out if logits_out is not None else sh_head.logits(sample_lm)))
+                    self._real_g1_by_hid[id(h_wire_dev)] = (g1_dev, n_seq, total, _mval(inputs, MTP_INPUT_REQUEST_SLOTS))
+                fut_kw = {"sampled_rows": sample_rows} if want_sampled else {"logits_rows": sample_rows}
+                fut = _Glm53SampledAsyncFuture(h_wire_dev, aux_dev, logits=logits_out, sampled_tokens=sampled_out, skip_aux_wire=cache_dev, probe=probe, lt_idx=lt_idx, total_tokens=total, **fut_kw)
+                return fut, None, meta
             fut, _ = runner_base.build_sampled_step_output(
                 h_wire_dev, aux_dev, inputs, lm_head, n_seq=n_seq, total_toks=total,
                 cu_q=cu_h, mode=mode, out_sharding=out_sh,
@@ -524,7 +497,24 @@ class Glm53Runner(FixedRingRunnerMixin, mtp.MtpRunnerMixin, TpuSpmdRunner):
                 after_sample_fn=(lambda s_tok: self._update_future_tokens_decode(inputs, h_dev, n_seq, next_token_ids=s_tok) if (mode == "decode" and not is_tv) else None),
                 future_cls=_Glm53SampledAsyncFuture, probe=probe, lt_idx=lt_idx, total_tokens=total,
             )
+            if is_tv and self._decode_tuning.real_2graph:
+                from rtp_llm.tpu.worker.modules.base.head_ops import _greedy_sample_head_jax, _head_logits_jax
+
+                g1_dev = _greedy_sample_head_jax(h_wire_dev[:total], lm_head) if self._decode_tuning.greedy_accept_fast else _head_logits_jax(h_wire_dev[:total], lm_head)
+                self._real_g1_by_hid[id(h_wire_dev)] = (g1_dev, n_seq, total, _mval(inputs, MTP_INPUT_REQUEST_SLOTS))
             return fut, None, meta
+        if is_tv and self._decode_tuning.real_2graph:
+            jw_phase = _mval(self._jax_trunk._jw_by_phase, phase)
+            lm_head = None if jw_phase is None else jw_phase.lm_head
+            if lm_head is not None:
+                if self._decode_tuning.sharded_head:
+                    sh_head = self._ensure_sharded_head(phase, lm_head)
+                    g1_dev = sh_head.greedy_tokens(h_wire_dev[:total]) if self._decode_tuning.greedy_accept_fast else sh_head.logits(h_wire_dev[:total])
+                else:
+                    from rtp_llm.tpu.worker.modules.base.head_ops import _greedy_sample_head_jax, _head_logits_jax
+
+                    g1_dev = _greedy_sample_head_jax(h_wire_dev[:total], lm_head) if self._decode_tuning.greedy_accept_fast else _head_logits_jax(h_wire_dev[:total], lm_head)
+                self._real_g1_by_hid[id(h_wire_dev)] = (g1_dev, n_seq, total, _mval(inputs, MTP_INPUT_REQUEST_SLOTS))
         if mode == "decode" and not is_tv:
             self._update_future_tokens_decode(inputs, h_dev, n_seq)
         return _Glm53AsyncFuture(h_wire_dev, aux_dev, probe, skip_aux_wire=keep_full_aux, lt_idx=lt_idx, total_tokens=total), None, meta

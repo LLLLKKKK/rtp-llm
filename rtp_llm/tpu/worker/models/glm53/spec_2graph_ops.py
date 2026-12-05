@@ -372,7 +372,17 @@ def maybe_create_glm53_two_graph_coordinator(runner: Any) -> Any:
     enabled = (str(raw_en).strip().lower() not in ("", "0", "false", "no", "off")) if str in type(raw_en).__mro__ else bool(raw_en)
     if not enabled:
         return None
+    from rtp_llm.tpu.worker.models.glm53.decode_contracts import resolve_decode_tuning
     from rtp_llm.tpu.worker.runtime.spec_2graph import TwoGraphSpecCoordinator
+
+    tuning = resolve_decode_tuning(cfg)
+    max_if = max(1, int(cfg["two_graph_max_in_flight"] if "two_graph_max_in_flight" in cfg and cfg["two_graph_max_in_flight"] is not None else 2))
+    sync_dbg = bool(cfg["two_graph_sync_debug"] if "two_graph_sync_debug" in cfg else False)
+    if tuning.real_2graph:
+        from rtp_llm.tpu.worker.models.glm53.spec_2graph_real import create_glm53_real_2graph_coordinator
+
+        sh_head = runner._sharded_head if "_sharded_head" in dir(runner) else None
+        return create_glm53_real_2graph_coordinator(runner, tuning, max_in_flight=max_if, sync_debug=sync_dbg, sharded_head=sh_head)
 
     geom = runner.geometry if "geometry" in dir(runner) else None
     raw_layers = runner.layers if "layers" in dir(runner) else ()
@@ -381,7 +391,5 @@ def maybe_create_glm53_two_graph_coordinator(runner: Any) -> Any:
     v_sz = int(geom.vocab) if geom is not None else int(cfg["vocab_size"] if "vocab_size" in cfg and cfg["vocab_size"] else 32)
     n_l = max(1, len(raw_layers)) if raw_layers else (int(geom.num_layers) if geom is not None else int(cfg["num_layers"] if "num_layers" in cfg and cfg["num_layers"] else 2))
     fmap_cap = max(16, int((runner.s_max if "s_max" in dir(runner) and runner.s_max else 64)))
-    max_if = max(1, int(cfg["two_graph_max_in_flight"] if "two_graph_max_in_flight" in cfg and cfg["two_graph_max_in_flight"] is not None else 2))
-    sync_dbg = bool(cfg["two_graph_sync_debug"] if "two_graph_sync_debug" in cfg else False)
     adapter = Glm53TwoGraphWiringAdapter(hidden_size=h_sz, vocab_size=v_sz, num_layers=n_l, propose_steps=max(0, int(raw_k)), future_map_capacity=fmap_cap)
     return TwoGraphSpecCoordinator(adapter, max_in_flight=max_if, sync_debug=sync_dbg, name="glm53_2graph_spec")

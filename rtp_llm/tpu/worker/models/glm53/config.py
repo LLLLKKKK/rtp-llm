@@ -688,6 +688,12 @@ def resolve_glm53_spmd_plan(cfg_map: Optional[Mapping[str, Any]], geom: Glm53Geo
     nb_val = int(raw_nb) if raw_nb is not None else None
     max_pages_per_seq = compute_p_max(max_seq_len, PAGE_SIZE, kv_num_blocks=nb_val, align=(4 if (nb_val is None or nb_val >= 4) else 1), min_blocks_to_cap=(1 if (nb_val is not None and nb_val < 128) else 128))
     dec_b = _align_buckets(tuple(batch_meta.positive_buckets(cfg["decode_buckets"], "decode_buckets") if _mval(cfg, "decode_buckets") is not None else DEFAULT_DECODE_BUCKETS), mc.decode_dp_size)
+    if _mval(cfg, "decode_buckets") is None and _mval(cfg, "glm53_decode_bucket_ladder") is not None and _mval(cfg, "glm53_decode_bucket_ladder") != ():
+        from .decode_contracts import resolve_decode_tuning
+
+        dec_ladder = resolve_decode_tuning(cfg, dp_size=mc.decode_dp_size).decode_bucket_ladder
+        if dec_ladder:
+            dec_b = _align_buckets(dec_ladder, mc.decode_dp_size)
     raw_qc = _mval(cfg, "prefill_q_chunk") or _mval(cfg, "q_chunk")
     q_chunk_cfg = int(raw_qc) if (type(raw_qc) is int and raw_qc > 0) else None
     if _mval(cfg, "prefill_token_buckets") is not None:
@@ -701,16 +707,26 @@ def resolve_glm53_spmd_plan(cfg_map: Optional[Mapping[str, Any]], geom: Glm53Geo
         raw_pf = DEFAULT_PREFILL_TOKEN_BUCKETS + extra_pf
     pf_b = _align_buckets(raw_pf, (2 * mc.prefill_cp_size) if (mc.prefill_cp_size > 1 and cp_zigzag) else mc.prefill_cp_size)
     eff_q_chunk = q_chunk_cfg if q_chunk_cfg is not None else max(pf_b)
-    return Glm53SpmdPlan(mc, mc.prefill_mode, mc.decode_mode, mc.pp_size, mc.pp_rank, mc.stage_devices_count, mc.prefill_cp_size, mc.prefill_tp_size, mc.prefill_ep_size, mc.decode_dp_size, mc.decode_tp_size, mc.decode_ep_size, mc.kv_layout, cp_method, cp_zigzag, bool(_mval(cfg, "enable_cuda_graph", False)), dec_b, pf_b, aot_compile.aot_dispatch_enabled(cfg).value, geom.n_experts, geom.n_heads, geom.dense_inter, geom.moe_inter, pd_role=pd_role, max_prefill_seqs=max_prefill_seqs, max_pages_per_seq=max_pages_per_seq, strict_pin=bool(_mval(cfg, "strict_pin", True)), assert_no_runtime_compile=bool(_mval(cfg, "assert_no_runtime_compile", True)), q_chunk=eff_q_chunk)
+    plan = Glm53SpmdPlan(mc, mc.prefill_mode, mc.decode_mode, mc.pp_size, mc.pp_rank, mc.stage_devices_count, mc.prefill_cp_size, mc.prefill_tp_size, mc.prefill_ep_size, mc.decode_dp_size, mc.decode_tp_size, mc.decode_ep_size, mc.kv_layout, cp_method, cp_zigzag, bool(_mval(cfg, "enable_cuda_graph", False)), dec_b, pf_b, aot_compile.aot_dispatch_enabled(cfg).value, geom.n_experts, geom.n_heads, geom.dense_inter, geom.moe_inter, pd_role=pd_role, max_prefill_seqs=max_prefill_seqs, max_pages_per_seq=max_pages_per_seq, strict_pin=bool(_mval(cfg, "strict_pin", True)), assert_no_runtime_compile=bool(_mval(cfg, "assert_no_runtime_compile", True)), q_chunk=eff_q_chunk)
+    if _mval(cfg, "prefill_token_buckets") is None and _mval(cfg, "glm53_prefill_bucket_ladder") is not None and _mval(cfg, "glm53_prefill_bucket_ladder") != ():
+        from .prefill_opts import resolve_prefill_opts
+
+        pf_ladder = resolve_prefill_opts(cfg, plan).bucket_ladder
+        if pf_ladder:
+            pf_b_new = _align_buckets(pf_ladder, (2 * mc.prefill_cp_size) if (mc.prefill_cp_size > 1 and cp_zigzag) else mc.prefill_cp_size)
+            plan = Glm53SpmdPlan(mc, mc.prefill_mode, mc.decode_mode, mc.pp_size, mc.pp_rank, mc.stage_devices_count, mc.prefill_cp_size, mc.prefill_tp_size, mc.prefill_ep_size, mc.decode_dp_size, mc.decode_tp_size, mc.decode_ep_size, mc.kv_layout, cp_method, cp_zigzag, bool(_mval(cfg, "enable_cuda_graph", False)), dec_b, pf_b_new, aot_compile.aot_dispatch_enabled(cfg).value, geom.n_experts, geom.n_heads, geom.dense_inter, geom.moe_inter, pd_role=pd_role, max_prefill_seqs=max_prefill_seqs, max_pages_per_seq=max_pages_per_seq, strict_pin=bool(_mval(cfg, "strict_pin", True)), assert_no_runtime_compile=bool(_mval(cfg, "assert_no_runtime_compile", True)), q_chunk=eff_q_chunk)
+    return plan
 
 
 def resolve_stage_devices(devices: Sequence[Any], plan: Glm53SpmdPlan, cfg_map: Optional[Mapping[str, Any]] = None) -> List[Any]:
     return pp_stage_slice.select_stage_devices(plan.mode_cfg, devices, cfg_map)
 
 
-def pspec_for_leaf(key: str, ndim: int, *, tp_axis: Optional[str], ep_axis: Any) -> Any:
+def pspec_for_leaf(key: str, ndim: int, *, tp_axis: Optional[str], ep_axis: Any, sharded_head: bool = False) -> Any:
     from jax.sharding import PartitionSpec as P
 
+    if sharded_head and key in ("lm_head", "head_w") and ep_axis is not None:
+        return P(ep_axis) if ndim == 1 else P(ep_axis, None)
     rule = LEAF_SHARD_AXIS[key] if key in LEAF_SHARD_AXIS else None
     ax = None if rule is None else (tp_axis if rule[0] == "tp" else ep_axis)
     if rule is None or ax is None or rule[1] >= ndim:
@@ -720,14 +736,14 @@ def pspec_for_leaf(key: str, ndim: int, *, tp_axis: Optional[str], ep_axis: Any)
     return P(*parts)
 
 
-def build_jw_pspecs(jw: Any, *, tp_axis: Optional[str], ep_axis: Any) -> Any:
+def build_jw_pspecs(jw: Any, *, tp_axis: Optional[str], ep_axis: Any, sharded_head: bool = False) -> Any:
     def _w(node: Any, key: str = "") -> Any:
         if node is None: return None
         nt = type(node)
         if nt is dict: return {k: _w(v, k) for k, v in node.items()}
         if nt is not tuple and tuple in nt.__mro__: return nt(*(_w(v, k) for k, v in zip(nt._fields, node)))
         if nt in (list, tuple): return nt(_w(v, key) for v in node)
-        return pspec_for_leaf(key, len(node.shape), tp_axis=tp_axis, ep_axis=ep_axis)
+        return pspec_for_leaf(key, len(node.shape), tp_axis=tp_axis, ep_axis=ep_axis, sharded_head=sharded_head)
     return _w(jw)
 
 

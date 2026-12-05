@@ -21,6 +21,15 @@ from .config import (
     _phase_axes, build_pool_pspecs, build_step_meta, fake_uniform_routing_enabled, pack_step_meta,
     resolve_dsa_block_config, resolve_glm53_spmd_plan, resolve_mtp_verify_width, step_meta_layout,
 )
+from .decode_contracts import DecodeGraphKey, Glm53DecodeTuning, HostStepView, resolve_decode_tuning
+from .decode_graph import Glm53DecodeMegaGraph
+from .decode_meta import NumpyDecodeMetaPacker, pack_dp_verify_batch, resolve_dp_step_stateless
+from .exec_spmd_meta import (
+    _i32_wire, _pack_tok_meta, _pack_tok_meta_np, _reorder_step_and_slots,
+    _slotted_step_for_pack, _unpack_ssot_view, _unpack_ssot_view_np, _unpack_step_meta,
+)
+from .prefill_buckets import select_prefill_warmup_buckets
+from .prefill_opts import Glm53PrefillOpts, resolve_prefill_opts
 from .types import Glm53IndexerJaxWeights, Glm53JaxTrunkConfig, Glm53LayerJaxWeights, Glm53PhaseMeshes, Glm53StageJaxWeights, Glm53StepMeta
 from .layer_ops import _PureJaxStageDsa, _indexer_topk_from_pages, _lin, _mla_attn_from_pages, _row_meta_from_step, _write_idx_kv_jax, _write_mla_kv_jax, eval_ep_moe, run_layer_core
 from . import weights_stream
@@ -61,71 +70,8 @@ def _init_spmd_ctx(runner: Any, plan: Glm53SpmdPlan) -> Tuple[bool, Any, SpmdSte
     return use_tpu, (Glm53DsaKernels(resolve_dsa_block_config(runner.config), topk=TOPK, kv_lora=runner.geometry.kv_lora, rope_dim=runner.geometry.rope) if use_tpu else _PureJaxStageDsa(runner.geometry)), ex, Glm53PhaseMeshes(prefill=ex.prefill_mesh, decode=ex.decode_mesh)
 
 
-def _i32_wire(arr: Any, rows: int) -> Tuple[bytes, str, List[int]]:
-    import numpy as np
-
-    host_a = np.asarray(spmd_mesh.to_host_np(sbind.require_worker_jax()[0], arr), np.int32)[: int(rows)]
-    return (np.ascontiguousarray(host_a).tobytes(), "int32", [int(host_a.shape[0]), TOPK])
-
-
-def _unpack_step_meta(meta_flat: Any, t_b: int, s_b: int, p_b: int) -> Glm53StepMeta:
-    lay = step_meta_layout(t_b, s_b, p_b)
-    return Glm53StepMeta(*(meta_flat[lay[k][0] : lay[k][1]] for k in ("tok", "pos", "seq_lens", "q_lens", "cu_q_lens", "page_indices", "distribution", "scalars")))
-
-
-def _pack_tok_meta(token_ids: Sequence[int], positions: Sequence[int], step: DsaStepMeta, t_b: int, *, uses_cp: bool, cp_size: int, cp_zigzag: bool) -> Any:
-    import numpy as np
-
-    arr, total = np.zeros((int(t_b), 4), np.int32), int(step.total_tokens)
-    cu, seq_ids = np.asarray(step.cu_q_lens, np.int32), np.zeros((total,), np.int32)
-    for s in range(int(step.num_seqs)):
-        seq_ids[int(cu[s]) : int(cu[s + 1])] = s
-    arr[:total, 0], arr[:total, 1], arr[:total, 2], arr[:total, 3] = np.asarray(token_ids[:total], np.int32), np.asarray(positions[:total], np.int32), seq_ids, 1
-    return spmd_mesh.cp_shard_sequence(arr, cp_size, seq_axis=0, zigzag=True) if (uses_cp and cp_size > 1 and cp_zigzag) else arr
-
-
 def rebind_array(arr: Any, mesh: Any, spec: Any) -> Any:
     return spmd_mesh.zero_copy_mesh_alias(arr, mesh, tuple(spec))
-
-
-def _unpack_ssot_view(
-    ssot: Any,
-    view: DeviceBlockTableView,
-    total_tokens: int,
-    num_seqs: int,
-    *,
-    num_blocks: Mapping[str, int],
-    page_size: int,
-    jax_mod: Any,
-) -> Tuple[List[int], List[int], DsaStepMeta]:
-    import numpy as np
-
-    tot, n_s = int(total_tokens), int(num_seqs)
-    if ssot is not None:
-        ri = int(view.ring_idx)
-        toks = [int(x) for x in ssot._host_tok_ids[ri, :tot].tolist()]
-        pos_row = ssot._host_positions[ri, 0, :tot] if len(ssot._host_positions.shape) == 3 else ssot._host_positions[ri, :tot]
-        pos = [int(x) for x in pos_row.tolist()]
-        cu = [int(x) for x in ssot._host_cu_q[ri, : n_s + 1].tolist()]
-        kv = [int(x) for x in ssot._host_kv_ends[ri, :n_s].tolist()]
-        p_act = max(1, min(int(ssot.spec.p_max), int(ssot._prev_active_cols[ri])))
-        raw_bt = np.asarray(ssot._host_bt[ri, :n_s, :p_act], dtype=np.int32)
-    else:
-        toks = [int(x) for x in np.asarray(spmd_mesh.to_host_np(jax_mod, view.token_ids_d[:tot]), np.int32).tolist()]
-        pos_d = view.positions_d[0] if len(view.positions_d.shape) == 2 else view.positions_d
-        pos = [int(x) for x in np.asarray(spmd_mesh.to_host_np(jax_mod, pos_d[:tot]), np.int32).tolist()]
-        cu = [int(x) for x in np.asarray(spmd_mesh.to_host_np(jax_mod, view.cu_q_d[: n_s + 1]), np.int32).tolist()]
-        kv = [int(x) for x in np.asarray(spmd_mesh.to_host_np(jax_mod, view.kv_ends_d[:n_s]), np.int32).tolist()]
-        raw_bt = np.asarray(spmd_mesh.to_host_np(jax_mod, view.block_table_d[:n_s]), np.int32)
-        p_act = int(raw_bt.shape[1]) if raw_bt.ndim == 2 else 1
-    bt: List[List[int]] = []
-    for i in range(n_s):
-        need = (int(kv[i]) + int(page_size) - 1) // int(page_size)
-        last_v = max((j + 1 for j in range(p_act) if int(raw_bt[i, j]) >= 0), default=0)
-        end_c = max(need, last_v)
-        bt.append([int(raw_bt[i, j]) for j in range(end_c)] if end_c > 0 else [])
-    step = build_step_meta({"cu_seqlens": cu, "kv_lens": kv, "block_tables": bt}, num_blocks=num_blocks, page_size=page_size)
-    return toks, pos, step
 
 
 def fetch_wire_and_probe(h_dev: Any, probe: Any, total: int, idx_t: Optional[Tuple[int, ...]] = None) -> Tuple[Tuple[bytes, str, List[int]], bool]:
@@ -164,109 +110,8 @@ def _unwrap_wire(val: Any, rows: int, width: int, *, as_i32: bool = False) -> An
     return np.asarray(val, dtype=(np.int32 if as_i32 else np.float32))[:rows, :width]
 
 
-def _reorder_step_and_slots(step: DsaStepMeta, raw_slots: Sequence[int]) -> Tuple[DsaStepMeta, List[int], List[int]]:
-    n_seq, pps = int(step.num_seqs), int(step.pages_per_seq)
-    slots = [int(s) for s in raw_slots]
-    if slots == list(range(n_seq)):
-        return step, slots, list(range(n_seq))
-    import numpy as np
-
-    seq_order = sorted(range(n_seq), key=lambda i: slots[i])
-    ord_slots = [slots[i] for i in seq_order]
-    sl = np.asarray([int(step.seq_lens[i]) for i in seq_order], np.int32)
-    ql = np.asarray([int(step.q_lens[i]) for i in seq_order], np.int32)
-    cu = np.concatenate([np.zeros((1,), np.int32), np.cumsum(ql, dtype=np.int32)])
-    pi = np.asarray(step.page_indices, np.int32).reshape(n_seq, pps)[seq_order].reshape(-1)
-    kv = np.asarray([int(step.kv_lens[i]) for i in seq_order], np.int32)
-    return DsaStepMeta(sl, ql, cu, pi, n_seq, int(step.total_tokens), pps, step.distribution, kv, step.page_size), ord_slots, seq_order
-
-
-def _slotted_step_for_pack(step: DsaStepMeta, ord_slots: Sequence[int], s_b: int) -> DsaStepMeta:
-    n_seq, pps = int(step.num_seqs), int(step.pages_per_seq)
-    if list(ord_slots) == list(range(n_seq)):
-        return step
-    import numpy as np
-
-    sl, ql = np.zeros((s_b,), np.int32), np.zeros((s_b,), np.int32)
-    pi = np.full((s_b, pps), OOB_PAGE, np.int32)
-    pi_in = np.asarray(step.page_indices, np.int32).reshape(n_seq, pps)
-    for k, s in enumerate(ord_slots):
-        sl[s], ql[s], pi[s] = int(step.seq_lens[k]), int(step.q_lens[k]), pi_in[k]
-    cu = np.concatenate([np.zeros((1,), np.int32), np.cumsum(ql, dtype=np.int32)])
-    return DsaStepMeta(sl, ql, cu, pi.reshape(-1), s_b, int(step.total_tokens), pps, step.distribution, sl, step.page_size)
-
-
 def _gather_ix_fn(a: Any, ix: Any) -> Any:
     return a[ix]
-
-
-def resolve_dp_step_stateless(
-    plan: Glm53SpmdPlan, phase: str, step: DsaStepMeta, s_b: int, total_pages: int, *,
-    decode_buckets: Optional[Sequence[int]] = None, slot_indices: Optional[Sequence[int]] = None,
-    extra_bt: Optional[Sequence[Sequence[int]]] = None, rank_seq_lens: Optional[Sequence[int]] = None,
-) -> Tuple[DsaStepMeta, List[int], List[int], int, Any]:
-    import numpy as np
-
-    n_seq = int(step.num_seqs)
-    dp = max(1, int(plan.dp_size))
-    eff_sb = max(dp, int(s_b or n_seq)) if phase == "decode" else int(s_b or max(1, n_seq))
-    ord_slots, seq_order = list(range(n_seq)), list(range(n_seq))
-    if phase != "decode" or not (plan.uses_dp and plan.kv_layout == spmd_mesh.KV_LAYOUT_PAGE_SHARDED):
-        return step, ord_slots, seq_order, eff_sb, extra_bt
-    ppr = int(total_pages) // dp
-    if ppr < 1:
-        raise PreEnqueueError(f"GLM-5.3 DP decode pages_per_rank={ppr} < 1 (total_pages={total_pages}, dp={dp})")
-    bt_in = np.asarray(step.page_indices, np.int32).reshape(n_seq, int(step.pages_per_seq)).tolist()
-    rank_sl = [int(x) for x in rank_seq_lens] if rank_seq_lens is not None else [int(x) for x in step.seq_lens]
-    ranks = spmd_mesh.resolve_dp_seq_ranks(bt_in, rank_sl, [0] * n_seq, int(step.page_size), dp, ppr, num_blocks=int(total_pages), exc_type=PreEnqueueError)
-    counts = [ranks.count(r) for r in range(dp)]
-    max_per_r = max(counts, default=0)
-    if max_per_r * dp > eff_sb:
-        picked = next((int(b) for b in sorted(int(x) for x in (decode_buckets or ())) if b >= max_per_r * dp and b % dp == 0), None)
-        if picked is None:
-            raise PreEnqueueError(f"GLM-5.3 DP decode seqs/rank={max_per_r} exceeds bucket={eff_sb} (dp={dp})")
-        eff_sb = picked
-    s_loc = max(1, eff_sb // dp)
-    if slot_indices is not None and len(slot_indices) == n_seq and len({int(s) for s in slot_indices}) == n_seq and all(0 <= int(s) < eff_sb and spmd_mesh.dp_kv_rank_for_slot(int(s), eff_sb, dp) == r for s, r in zip(slot_indices, ranks)):
-        raw_slots = [int(s) for s in slot_indices]
-    else:
-        offs, raw_slots = [0] * dp, []
-        for r in ranks:
-            raw_slots.append(r * s_loc + offs[r])
-            offs[r] += 1
-    eff_step, ord_slots, seq_order = _reorder_step_and_slots(step, raw_slots)
-    return eff_step, ord_slots, seq_order, eff_sb, extra_bt
-
-
-def pack_dp_verify_batch(
-    eff_step: DsaStepMeta, token_ids: Sequence[int], positions: Sequence[int], s_b: int, n_seq: int, p_sz: int, plan: Glm53SpmdPlan,
-    *, slot_indices: Optional[Sequence[int]] = None, seq_order: Optional[Sequence[int]] = None, orig_cu_q: Optional[Sequence[int]] = None, allow_raise: bool = True,
-) -> Tuple[Optional[int], Any, Optional[List[int]]]:
-    import numpy as np
-
-    s_loc = s_b // p_sz
-    ord_slots = list(range(n_seq)) if slot_indices is None else [int(s) for s in slot_indices]
-    ord_seq = list(range(n_seq)) if seq_order is None else [int(i) for i in seq_order]
-    q_l = [int(x) for x in eff_step.q_lens]
-    rank_reqs: List[List[Tuple[int, int, int]]] = [[] for _ in range(p_sz)]
-    for k, sl in enumerate(ord_slots):
-        rank_reqs[sl // s_loc].append((ord_seq[k], sl, q_l[k]))
-    max_rq = max((sum(x[2] for x in reqs) for reqs in rank_reqs), default=1)
-    if max_rq <= s_loc and ord_slots == list(range(n_seq)) and ord_seq == list(range(n_seq)):
-        return None, None, None
-    t_b = s_b if max_rq <= s_loc else plan.decode_verify_token_bucket(p_sz * max_rq, allow_raise=allow_raise)
-    assert t_b is not None
-    t_loc, cu = t_b // p_sz, np.asarray(eff_step.cu_q_lens if orig_cu_q is None else orig_cu_q, np.int32)
-    tok_meta_np, dst_idx = np.zeros((t_b, 4), np.int32), [0] * int(eff_step.total_tokens)
-    for r in range(p_sz):
-        cur = r * t_loc
-        for orig_i, sl, cnt in rank_reqs[r]:
-            if cnt <= 0: continue
-            s0, s1 = int(cu[orig_i]), int(cu[orig_i + 1])
-            tok_meta_np[cur : cur + cnt, 0], tok_meta_np[cur : cur + cnt, 1], tok_meta_np[cur : cur + cnt, 2], tok_meta_np[cur : cur + cnt, 3] = np.asarray(token_ids[s0:s1], np.int32), np.asarray(positions[s0:s1], np.int32), sl, 1
-            dst_idx[s0:s1] = range(cur, cur + cnt)
-            cur += cnt
-    return t_b, tok_meta_np, dst_idx
 
 
 class Glm53SpmdTrunkController:
@@ -292,6 +137,22 @@ class Glm53SpmdTrunkController:
         self._layer_groups: Tuple[layer_compile.LayerGroupSpec, ...] = ()
         self._guard_armed: bool = False
         self._last_guard_report: Any = None
+        self._prefill_opts: Glm53PrefillOpts = resolve_prefill_opts(runner.config, plan)
+        self._decode_tuning: Glm53DecodeTuning = resolve_decode_tuning(runner.config, dp_size=plan.dp_size)
+        self._megagraph: Glm53DecodeMegaGraph = Glm53DecodeMegaGraph(self)
+        self._meta_packer: Optional[NumpyDecodeMetaPacker] = None
+
+    def _ensure_meta_packer(self) -> NumpyDecodeMetaPacker:
+        if self._meta_packer is None:
+            self._meta_packer = NumpyDecodeMetaPacker(self._runner.num_blocks, decode_buckets=self.plan.decode_buckets)
+        return self._meta_packer
+
+    def _phase_opt_suffix(self, phase: str) -> Tuple[str, ...]:
+        if phase == "prefill":
+            fp = self._prefill_opts.fingerprint()
+            return (fp,) if fp else ()
+        fp = self._decode_tuning.graph_fingerprint()
+        return (fp,) if fp else ()
 
     @property
     def layer_exec(self) -> Optional[layer_compile.CompiledLayerExecutor]:
@@ -443,6 +304,8 @@ class Glm53SpmdTrunkController:
                         k_scale=self.k_scale, parity=parity, use_tpu=use_tpu, is_decode=(not is_pf), tp_axis=tp_ax,
                         tp_size=tp_sz, ep_axis=ep_ax, ep_size=ep_sz, p_axis=(p_ax if p_sz > 1 else None), p_size=p_sz,
                         kv_axis=kv_ax, ppr=ppr, cp_method=self.plan.cp_method, fake_uniform=self.fake_uniform,
+                        prefill_opts=(self._prefill_opts if is_pf else None),
+                        decode_tuning=(self._decode_tuning if not is_pf else None),
                     )
                     st_o.append((nmn, nmr, nip) if hi else (nmn, nmr))
                     xs_o.append(cx)
@@ -519,6 +382,11 @@ class Glm53SpmdTrunkController:
                 emb_w = jw_p.embed if jw_p.embed is not None else sds((1, geom.hidden), jnp.float32, sharding=rep_s)
                 fn_w = jw_p.final_norm if jw_p.final_norm is not None else sds((geom.hidden,), jnp.float32, sharding=rep_s)
                 buckets = self.plan.decode_buckets if phase == "decode" else self.plan.prefill_token_buckets
+                if phase == "prefill":
+                    max_wb = self._runner.config["glm53_prefill_max_warmup_buckets"] if ("config" in dir(self._runner) and self._runner.config is not None and "glm53_prefill_max_warmup_buckets" in self._runner.config) else None
+                    if max_wb is not None:
+                        buckets = select_prefill_warmup_buckets(buckets, max_warmup_buckets=int(max_wb))
+                opt_sfx = self._phase_opt_suffix(phase)
                 jobs: List[layer_compile.StagePrecompileJob] = []
                 seen_keys: set[Any] = set()
                 vw = resolve_mtp_verify_width(self._runner.config) if (phase == "decode" and self._runner.mtp_enabled) else 1
@@ -557,7 +425,7 @@ class Glm53SpmdTrunkController:
                         emb_head = (tok_sds, tk_sds) if self.is_first_stage else (sds((t_b, int(geom.hidden)), jnp.float32, sharding=tok_s), tk_sds)
                         for use_fm in ((False, True) if sub_on else (False,)):
                             _b_emb, _get_st, _, _get_w, _b_grp, _ = self._bucket_builders(phase, t_b, s_b, p_b, use_fmap=use_fm, has_aux=False, aux_raw_present=False)
-                            ek = ("embed", phase, t_b, self.is_first_stage, use_fm)
+                            ek = ("embed", phase, t_b, self.is_first_stage, use_fm, *opt_sfx)
                             if ek not in seen_keys:
                                 seen_keys.add(ek)
                                 fm_sds = (sds((self._runner.token_substitutor.layout.map_size,), jnp.int32, sharding=rep_s),) if use_fm else ()
@@ -565,7 +433,7 @@ class Glm53SpmdTrunkController:
                                 jobs.append(layer_compile.StagePrecompileJob(ek, lex.get_or_build(ek, _b_emb), (*e_head, emb_w), aot_split=layer_compile.StageAotSplit(e_head, emb_w, ())))
                             if not use_fm:
                                 for sig, rep in rep_by_sig.items():
-                                    gk = (("layer_prefill_apg3" if phase == "prefill" else f"layer_{phase}"), sig, (t_b, s_b, p_b))
+                                    gk = (("layer_prefill_apg3" if phase == "prefill" else f"layer_{phase}"), sig, (t_b, s_b, p_b), *opt_sfx)
                                     if gk not in seen_keys:
                                         seen_keys.add(gk)
                                         gfn = lex.get_or_build(gk, lambda _r=rep, _bg=_b_grp: _bg(_r), donate_argnums=(1,))
@@ -576,7 +444,7 @@ class Glm53SpmdTrunkController:
                             for arp_v in ((True, False) if ha_v else (False,)):
                                 for lo_v in ((False, True) if self.is_last_stage else (False,)):
                                     _bfn = self._bucket_builders(phase, t_b, s_b, p_b, use_fmap=False, has_aux=ha_v, aux_raw_present=arp_v, last_only=lo_v)[5]
-                                    fn_k = ("final_norm", phase, t_b, self.is_last_stage, ha_v, arp_v, need_unzig, lo_v, int(s_b) if lo_v else 0)
+                                    fn_k = ("final_norm", phase, t_b, self.is_last_stage, ha_v, arp_v, need_unzig, lo_v, int(s_b) if lo_v else 0, *opt_sfx)
                                     if fn_k not in seen_keys:
                                         seen_keys.add(fn_k)
                                         fn_head: Tuple[Any, ...] = (x_sds, tk_sds, x_sds) if arp_v else (x_sds, tk_sds)
@@ -584,7 +452,19 @@ class Glm53SpmdTrunkController:
                                         jobs.append(layer_compile.StagePrecompileJob(fn_k, lex.get_or_build(fn_k, _bfn), (*fn_head, fn_w, *fn_tail), aot_split=layer_compile.StageAotSplit(fn_head, fn_w, fn_tail)))
                         for ha_v in ((False, True) if self.aux_layers else (False,)):
                             for use_fm in ((False, True) if sub_on else (False,)):
-                                self._jitted[(phase, t_b, s_b, p_b, ha_v, use_fm)] = True
+                                sk_w: DecodeGraphKey = (phase, t_b, s_b, p_b, ha_v, use_fm)
+                                if phase == "decode" and self._decode_tuning.megagraph:
+                                    self._megagraph.ensure(sk_w)
+                                    ek_mg = self._megagraph.exec_key(sk_w)
+                                    if ek_mg not in seen_keys:
+                                        seen_keys.add(ek_mg)
+                                        st_all_sds = tuple(
+                                            jax.tree_util.tree_map(lambda a: sds(a.shape, a.dtype, sharding=a.sharding), _get_st(g))
+                                            for g in self._layer_groups
+                                        )
+                                        w_all_sds = tuple(_get_w(g) for g in self._layer_groups)
+                                        jobs.append(layer_compile.StagePrecompileJob(ek_mg, lex.get_or_build(ek_mg, lambda: None), ((x_sds, tk_sds), st_all_sds, w_all_sds, meta_sds, tok_sds)))
+                                self._jitted[(*sk_w, *opt_sfx)] = True
                         warmed.append((phase, t_b, s_b, p_b))
                 lex.precompile_stage_jobs(jobs, label=f"glm53:{phase}", workers=eff_w, use_exec_disk_cache=True)
             if len(phases_t) > 1:
@@ -627,40 +507,89 @@ class Glm53SpmdTrunkController:
             if positions is None or step is None:
                 raise ValueError("forward_device requires (token_ids, positions, step)")
         phase = "decode" if str(mode).lower() == "decode" else "prefill"
+        packed_step = None
+        if type(view_or_tokens) is DeviceBlockTableView:
+            if total_tokens is None or num_seqs is None:
+                raise ValueError("forward_device with DeviceBlockTableView requires total_tokens and num_seqs")
+            ssot_ref = self._runner._ssot_mla if "_ssot_mla" in dir(self._runner) else None
+            if phase == "decode" and self._decode_tuning.fast_meta and ssot_ref is not None:
+                ri = int(view_or_tokens.ring_idx)
+                pos_row = ssot_ref._host_positions[ri, 0, : int(total_tokens)] if len(ssot_ref._host_positions.shape) == 3 else ssot_ref._host_positions[ri, : int(total_tokens)]
+                p_act = max(1, min(int(ssot_ref.spec.p_max), int(ssot_ref._prev_active_cols[ri])))
+                hv = HostStepView(
+                    ring_idx=ri,
+                    total_tokens=int(total_tokens),
+                    num_seqs=int(num_seqs),
+                    page_size=int(self._runner.page_size),
+                    token_ids=ssot_ref._host_tok_ids[ri, : int(total_tokens)],
+                    positions=pos_row,
+                    cu_q=ssot_ref._host_cu_q[ri, : int(num_seqs) + 1],
+                    kv_ends=ssot_ref._host_kv_ends[ri, : int(num_seqs)],
+                    block_table=ssot_ref._host_bt[ri, : int(num_seqs), :p_act],
+                    p_act=p_act,
+                )
+                packed_step = self._ensure_meta_packer().pack(
+                    hv, self.plan, slot_indices=slot_indices, last_token_indices=last_token_indices, verify=(int(total_tokens) > int(num_seqs)),
+                )
+            elif phase == "prefill" and self._prefill_opts.host_meta_vectorized:
+                token_ids, positions, step = _unpack_ssot_view_np(ssot_ref, view_or_tokens, int(total_tokens), int(num_seqs), num_blocks=self._runner.num_blocks, page_size=self._runner.page_size, jax_mod=jax)
+            else:
+                token_ids, positions, step = _unpack_ssot_view(ssot_ref, view_or_tokens, int(total_tokens), int(num_seqs), num_blocks=self._runner.num_blocks, page_size=self._runner.page_size, jax_mod=jax)
+        else:
+            token_ids = view_or_tokens
+            if positions is None or step is None:
+                raise ValueError("forward_device requires (token_ids, positions, step)")
+        opt_sfx = self._phase_opt_suffix(phase)
         guard = ZeroRecompileGuard(jax, layer_exec=self._layer_exec, strict=True, label=f"glm53.{phase}") if self._guard_armed else None
         try:
             with guard if guard is not None else contextlib.nullcontext():
                 self._ensure_phase_weights(phase)
-                total, n_seq = int(step.total_tokens), int(step.num_seqs)
-                t_b, s_b, p_b = self.plan.bucket_decode_shape(n_seq, int(step.pages_per_seq)) if phase == "decode" else self.plan.bucket_prefill_shape(total, n_seq, int(step.pages_per_seq))
                 mesh = self._meshes.for_phase(phase)
                 is_pf, p_ax, p_sz, _, _, _, _, _ = _phase_axes(self.plan, mesh, phase)
                 self._ensure_pool_phase(phase)
-                total_pages = int(self._runner.num_blocks[TAG_MLA_KV])
-                kv_lock = self._runner._kv_pool_lock if "_kv_pool_lock" in dir(self._runner) else None
-                with (contextlib.nullcontext() if kv_lock is None else kv_lock):
-                    eff_step, ord_slots, seq_order, s_b, _ = resolve_dp_step_stateless(
-                        self.plan, phase, step, s_b, total_pages, decode_buckets=self.plan.decode_buckets, slot_indices=slot_indices,
-                    )
-                    if phase == "decode" and total <= s_b:
-                        t_b = max(t_b, s_b)
-                dst_idx: Optional[List[int]] = None
-                tok_meta_np: Any = None
-                if phase == "decode":
-                    if p_sz <= 1:
-                        if total > t_b:
-                            t_v = self.plan.decode_verify_token_bucket(total, allow_raise=True)
-                            assert t_v is not None
-                            t_b = t_v
-                    else:
-                        t_v, tok_meta_np, dst_idx = pack_dp_verify_batch(eff_step, token_ids, positions, s_b, n_seq, p_sz, self.plan, slot_indices=ord_slots, seq_order=seq_order, orig_cu_q=step.cu_q_lens, allow_raise=True)
-                        if t_v is not None: t_b = t_v
                 uses_cp = phase == "prefill" and p_sz > 1
                 rep_s = spmd_mesh.make_sharding(mesh, ())
                 tok_s = spmd_mesh.make_sharding(mesh, (p_ax, None) if p_sz > 1 else ())
                 _put_h = lambda a, sh: spmd_mesh.put_host_array_to_global_sharding(jax, a, np.shape(a), sh)
-                meta_d = _put_h(pack_step_meta(t_b, s_b, p_b, _slotted_step_for_pack(eff_step, ord_slots, s_b), token_ids, positions), rep_s)
-                tok_d = _put_h(tok_meta_np if tok_meta_np is not None else _pack_tok_meta(token_ids, positions, eff_step, t_b, uses_cp=uses_cp, cp_size=p_sz, cp_zigzag=self.plan.cp_zigzag), tok_s)
+                if packed_step is not None:
+                    total = int(total_tokens or 0)
+                    t_b, s_b, p_b = packed_step.t_b, packed_step.s_b, packed_step.p_b
+                    ord_slots = list(packed_step.ord_slots)
+                    dst_idx = None if packed_step.dst_idx is None else list(packed_step.dst_idx)
+                    m0, m1 = packed_step.layout["meta"]
+                    t0, t1 = packed_step.layout["tok_meta"]
+                    meta_d = _put_h(packed_step.buf[m0:m1], rep_s)
+                    tok_d = _put_h(packed_step.buf[t0:t1].reshape(t_b, 4), tok_s)
+                else:
+                    total, n_seq = int(step.total_tokens), int(step.num_seqs)
+                    t_b, s_b, p_b = self.plan.bucket_decode_shape(n_seq, int(step.pages_per_seq)) if phase == "decode" else self.plan.bucket_prefill_shape(total, n_seq, int(step.pages_per_seq))
+                    total_pages = int(self._runner.num_blocks[TAG_MLA_KV])
+                    kv_lock = self._runner._kv_pool_lock if "_kv_pool_lock" in dir(self._runner) else None
+                    with (contextlib.nullcontext() if kv_lock is None else kv_lock):
+                        eff_step, ord_slots, seq_order, s_b, _ = resolve_dp_step_stateless(
+                            self.plan, phase, step, s_b, total_pages, decode_buckets=self.plan.decode_buckets, slot_indices=slot_indices,
+                        )
+                        if phase == "decode" and total <= s_b:
+                            t_b = max(t_b, s_b)
+                    dst_idx = None
+                    tok_meta_np: Any = None
+                    if phase == "decode":
+                        if p_sz <= 1:
+                            if total > t_b:
+                                t_v = self.plan.decode_verify_token_bucket(total, allow_raise=True)
+                                assert t_v is not None
+                                t_b = t_v
+                        else:
+                            t_v, tok_meta_np, dst_idx = pack_dp_verify_batch(eff_step, token_ids, positions, s_b, n_seq, p_sz, self.plan, slot_indices=ord_slots, seq_order=seq_order, orig_cu_q=step.cu_q_lens, allow_raise=True)
+                            if t_v is not None: t_b = t_v
+                    meta_d = _put_h(pack_step_meta(t_b, s_b, p_b, _slotted_step_for_pack(eff_step, ord_slots, s_b), token_ids, positions), rep_s)
+                    if tok_meta_np is not None:
+                        tok_arr = tok_meta_np
+                    elif phase == "prefill" and self._prefill_opts.host_meta_vectorized:
+                        tok_arr = _pack_tok_meta_np(token_ids, positions, eff_step, t_b, uses_cp=uses_cp, cp_size=p_sz, cp_zigzag=self.plan.cp_zigzag)
+                    else:
+                        tok_arr = _pack_tok_meta(token_ids, positions, eff_step, t_b, uses_cp=uses_cp, cp_size=p_sz, cp_zigzag=self.plan.cp_zigzag)
+                    tok_d = _put_h(tok_arr, tok_s)
                 has_aux = bool(capture_aux_hidden and self.aux_layers)
                 use_fmap = future_map is not None
                 need_unzig = is_pf and p_sz > 1 and self.plan.cp_zigzag
@@ -672,7 +601,7 @@ class Glm53SpmdTrunkController:
                 lid_to_pos = {int(l): i for i, l in enumerate(self._backbone)}
                 aux_pos = tuple(lid_to_pos[int(a)] for a in self.aux_layers if int(a) in lid_to_pos) if has_aux else ()
                 _build_emb, _get_st, _set_st, _get_w, _build_grp, _build_fn = self._bucket_builders(phase, t_b, s_b, p_b, use_fmap=use_fmap, has_aux=has_aux, aux_raw_present=bool(has_aux and aux_pos), last_only=last_only)
-                emb_key = ("embed", phase, t_b, self.is_first_stage, use_fmap)
+                emb_key = ("embed", phase, t_b, self.is_first_stage, use_fmap, *opt_sfx)
                 if self.is_first_stage:
                     fmap_d = (spmd_mesh.zero_copy_mesh_alias(future_map, mesh, ()) if sbind._is_jax_array(future_map) else _put_h(future_map, rep_s)) if use_fmap else None
                     emb_head: Tuple[Any, ...] = (tok_d, tk_a, fmap_d) if use_fmap else (tok_d, tk_a)
@@ -695,22 +624,35 @@ class Glm53SpmdTrunkController:
                 x, tk_b = lex.call_executable(emb_key, (*emb_head, emb_w), aot_head=emb_head, aot_stable=emb_w, aot_tail=())
                 bkey = (t_b, s_b, p_b)
                 t0 = time.perf_counter()
-                step_key = (phase, t_b, s_b, p_b, has_aux, use_fmap)
+                mg_key: DecodeGraphKey = (phase, t_b, s_b, p_b, has_aux, use_fmap)
+                step_key = (*mg_key, *opt_sfx)
                 is_new = step_key not in self._jitted
-                (x, tk_b), aux_map = lex.run_groups((x, tk_b), self._layer_groups, phase=("layer_prefill_apg3" if phase == "prefill" else f"layer_{phase}"), bucket_key=bkey, get_group_weights=_get_w, get_group_state=_get_st, set_group_state=_set_st, build_group_fn=_build_grp, shared_args=(meta_d, tok_d), donate_argnums=(1,), aux_layers=aux_pos, state_lock=_GroupIoLock(self._layer_groups, self._backbone))
-                aux_raw = None
-                if has_aux and aux_pos:
-                    av = aux_map[aux_pos[0]]
-                    aux_raw = av[0] if type(av) is tuple else av
-                fn_key = ("final_norm", phase, t_b, self.is_last_stage, has_aux, aux_raw is not None, need_unzig, last_only, int(s_b) if last_only else 0)
+                if phase == "decode" and self._decode_tuning.megagraph and self._megagraph.has_key(mg_key):
+                    st_in = tuple(_get_st(g) for g in self._layer_groups)
+                    w_in = tuple(_get_w(g) for g in self._layer_groups)
+                    (x, tk_b), st_out, aux_raw = self._megagraph.run_with_aux(mg_key, (x, tk_b), st_in, w_in, meta_d, tok_d)
+                    for g, so in zip(self._layer_groups, st_out):
+                        _set_st(g, so)
+                else:
+                    grp_phase = ("layer_prefill_apg3" if phase == "prefill" else f"layer_{phase}")
+                    (x, tk_b), aux_map = lex.run_groups((x, tk_b), self._layer_groups, phase=grp_phase, bucket_key=((*bkey, *opt_sfx) if opt_sfx else bkey), get_group_weights=_get_w, get_group_state=_get_st, set_group_state=_set_st, build_group_fn=_build_grp, shared_args=(meta_d, tok_d), donate_argnums=(1,), aux_layers=aux_pos, state_lock=_GroupIoLock(self._layer_groups, self._backbone))
+                    aux_raw = None
+                    if has_aux and aux_pos:
+                        av = aux_map[aux_pos[0]]
+                        aux_raw = av[0] if type(av) is tuple else av
+                fn_key = ("final_norm", phase, t_b, self.is_last_stage, has_aux, aux_raw is not None, need_unzig, last_only, int(s_b) if last_only else 0, *opt_sfx)
                 fn_head: Tuple[Any, ...] = (x, tk_b, aux_raw) if (aux_raw is not None) else (x, tk_b)
                 lt_d = None
                 if last_only and last_token_indices is not None:
-                    lt_np = np.full((s_b,), -1, np.int32)
-                    raw_lt = [dst_idx[int(ix)] for ix in last_token_indices] if dst_idx is not None else list(last_token_indices)
-                    src_lt = np.asarray(raw_lt, np.int32).reshape(-1)[:s_b]
-                    lt_np[: len(src_lt)] = src_lt
-                    lt_d = _put_h(lt_np, rep_s)
+                    if packed_step is not None:
+                        l0, l1 = packed_step.layout["last_tok"]
+                        lt_d = _put_h(packed_step.buf[l0:l1], rep_s)
+                    else:
+                        lt_np = np.full((s_b,), -1, np.int32)
+                        raw_lt = [dst_idx[int(ix)] for ix in last_token_indices] if dst_idx is not None else list(last_token_indices)
+                        src_lt = np.asarray(raw_lt, np.int32).reshape(-1)[:s_b]
+                        lt_np[: len(src_lt)] = src_lt
+                        lt_d = _put_h(lt_np, rep_s)
                 lex.get_or_build(fn_key, _build_fn)
                 fn_args_d: Tuple[Any, ...] = (*fn_head, fn_w, lt_d) if last_only else (*fn_head, fn_w)
                 f_outs = lex.call_executable(fn_key, fn_args_d, aot_head=fn_head, aot_stable=fn_w, aot_tail=((lt_d,) if last_only else ()))

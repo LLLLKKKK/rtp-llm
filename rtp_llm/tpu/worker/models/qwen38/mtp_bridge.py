@@ -12,7 +12,7 @@ from rtp_llm.tpu.protocol import (
     MTP_INPUT_ACCEPTED_TOKENS, MTP_INPUT_DRAFT_BLOCK_TABLES, MTP_INPUT_DRAFT_KV_LENS, MTP_INPUT_PAIRED_HIDDENS,
     MTP_INPUT_REQUEST_SLOTS, TensorPayload,
 )
-from rtp_llm.tpu.worker.modules.base import linear as lin_mod, norms, rope as rope_mod, sampling as mod_sampling
+from rtp_llm.tpu.worker.modules.base import linear as lin_mod, norms, rope as rope_mod, sampling as mod_sampling, sharded_head
 from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
 from rtp_llm.tpu.worker.runtime import async_chain, batch_meta, bf16_wire, pd_wire, runner_base, spmd_mesh
 
@@ -106,8 +106,10 @@ def mtp_seq_attn_chunked(
     p_k: Any, p_v: Any, p_b: Any, p_r: Any, topk_s: Any, freeze: Any, pad_page: Any,
     *, qq: int, pp: int, pt: int, pb: int, c: int, k_top: int, h_n: int, kvh: int, d: int, di: int,
     neg_val: float, atol_val: float, p_ring: Any = None, sl: Any = 0,
+    kv_span_cap: Optional[int] = None, return_pools: bool = True,
 ) -> Tuple[Any, ...]:
-    span, nb_max, cap, rep = pp * pt, pp * pb, (qq + c - 1) // c, h_n // kvh
+    eff_pp = min(int(pp), int(kv_span_cap)) if kv_span_cap is not None else int(pp)
+    span, nb_max, cap, rep = eff_pp * pt, eff_pp * pb, (qq + c - 1) // c, h_n // kvh
     now = prev + qn
     b0, j_v = prev // c, jnp.arange(cap, dtype=jnp.int32)
     ar_c = jnp.arange(c, dtype=jnp.int32)
@@ -185,6 +187,8 @@ def mtp_seq_attn_chunked(
         out_s, sel_s = lax.fori_loop(0, n_chunks, _body, (init_o, init_tk))
     else:
         out_s, sel_s = _run_blk(q_idx_s, q_attn_s, gate_s, pos_s, topk_s, qq)
+    if not return_pools:
+        return (out_s, sel_s, brows_safe, b_val, r_val) if p_ring is not None else (out_s, sel_s, brows_safe, b_val)
     if p_ring is not None:
         return out_s, sel_s, brows_safe, b_val, p_b, p_ring, r_val
     return out_s, sel_s, brows_safe, b_val, p_b
@@ -435,19 +439,37 @@ def _get_upd_last_pad_fn(face: Any, cb: int, cqb: int, hidden: int, expect: int)
 
 def get_single_bridge_fn(face: Any, cb: int, cqb: int, bucket: int, p_max: int, *, with_propose: bool) -> Any:
     del p_max
-    key = ("mtp_bridge_single", int(cb), int(cqb), int(bucket), bool(with_propose))
+    lm_mode = str(face._opts.lm_head_mode) if "_opts" in dir(face) else "replicated"
+    key: Tuple[Any, ...] = ("mtp_bridge_single", int(cb), int(cqb), int(bucket), bool(with_propose))
+    if lm_mode != "replicated":
+        key = key + (lm_mode,)
     fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
-        xp = face._xp
+        xp, lax, jax = face._xp, face._lax, face._jax
         cb_i, cqb_i, b_i = int(cb), int(cqb), int(bucket)
+        use_vsh = lm_mode == "vocab_sharded" and "_head_sampler" in dir(face) and face._head_sampler is not None and face._head_sampler.axis is not None
 
-        def _bridge(samp: Any, mout: Any, kvl_d: Any, ql_d: Any, lm_nk: Any) -> Tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
+        def _argmax_vsh(x_in: Any, w_sh: Any) -> Any:
+            P, ax, orig_v = face._P, face._head_sampler.axis, int(face._head_sampler._orig_vocab)
+            fn_loc = lambda x, w: sharded_head.sharded_greedy_argmax_core(xp, lax, x, w, axis=ax, orig_vocab=orig_v)
+            if "shard_map" in dir(jax):
+                sm = jax.shard_map(fn_loc, mesh=face._mesh, in_specs=(P(), P(ax, None)), out_specs=P())
+            else:
+                from jax.experimental.shard_map import shard_map
+                sm = shard_map(fn_loc, mesh=face._mesh, in_specs=(P(), P(ax, None)), out_specs=P(), check_rep=False)
+            return sm(x_in, w_sh)
+
+        def _bridge(samp: Any, mout: Any, kvl_d: Any, ql_d: Any, lm_w: Any) -> Tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
             ql_1d = ql_d[:cb_i]
             act = ql_1d > 0
             fin_r = xp.clip(xp.arange(cb_i, dtype=xp.int32) * cqb_i + ql_1d - 1, 0, max(1, cb_i * cqb_i) - 1)
             last_s = xp.where(act[:, None], samp[fin_r].astype(xp.float32), xp.float32(0.0))
             last_m = xp.where(act[:, None], mout[fin_r].astype(xp.float32), xp.float32(0.0))
-            first_toks = xp.where(act, mod_sampling.greedy_sample_chunked_jax(last_s, lm_nk).astype(xp.int32), xp.int32(0))
+            if use_vsh:
+                raw_toks = _argmax_vsh(last_s, lm_w)
+                first_toks = xp.where(act, raw_toks.astype(xp.int32), xp.int32(0))
+            else:
+                first_toks = xp.where(act, mod_sampling.greedy_sample_chunked_jax(last_s, lm_w).astype(xp.int32), xp.int32(0))
             if not with_propose:
                 z1 = xp.zeros((1,), xp.int32)
                 return last_s, last_m, first_toks, z1, z1, z1, z1, xp.zeros((1,), xp.float32)
@@ -457,19 +479,37 @@ def get_single_bridge_fn(face: Any, cb: int, cqb: int, bucket: int, p_max: int, 
             return last_s, last_m, first_toks, p_tok, p_kvl, p_kvl, p_ql, last_m
 
         out_sh = (face._repl, face._repl, face._repl, face._repl, face._repl, face._repl, face._repl, face._shard_b) if with_propose else (face._repl,) * 8
-        fn = face._jax.jit(_bridge, out_shardings=out_sh)
+        fn = jax.jit(_bridge, out_shardings=out_sh)
         face._greedy_jits[key] = fn
     return fn
 
 
 def _get_post_bridge_fn(face: Any, cb: int, bucket: int, expect: int, *, with_propose: bool) -> Any:
-    key = ("mtp_bridge_post", int(cb), int(bucket), int(expect), bool(with_propose))
+    lm_mode = str(face._opts.lm_head_mode) if "_opts" in dir(face) else "replicated"
+    key: Tuple[Any, ...] = ("mtp_bridge_post", int(cb), int(bucket), int(expect), bool(with_propose))
+    if lm_mode != "replicated":
+        key = key + (lm_mode,)
     fn = face._greedy_jits[key] if key in face._greedy_jits else None
     if fn is None:
-        xp, cb_i, b_i = face._xp, int(cb), int(bucket)
+        xp, lax, jax = face._xp, face._lax, face._jax
+        cb_i, b_i = int(cb), int(bucket)
+        use_vsh = lm_mode == "vocab_sharded" and "_head_sampler" in dir(face) and face._head_sampler is not None and face._head_sampler.axis is not None
 
-        def _post(last_s: Any, last_m: Any, ql_p_d: Any, lm_nk: Any) -> Tuple[Any, Any, Any]:
-            first_toks = mod_sampling.greedy_sample_chunked_jax(last_s, lm_nk).astype(xp.int32)
+        def _argmax_vsh_p(x_in: Any, w_sh: Any) -> Any:
+            P, ax, orig_v = face._P, face._head_sampler.axis, int(face._head_sampler._orig_vocab)
+            fn_loc = lambda x, w: sharded_head.sharded_greedy_argmax_core(xp, lax, x, w, axis=ax, orig_vocab=orig_v)
+            if "shard_map" in dir(jax):
+                sm = jax.shard_map(fn_loc, mesh=face._mesh, in_specs=(P(), P(ax, None)), out_specs=P())
+            else:
+                from jax.experimental.shard_map import shard_map
+                sm = shard_map(fn_loc, mesh=face._mesh, in_specs=(P(), P(ax, None)), out_specs=P(), check_rep=False)
+            return sm(x_in, w_sh)
+
+        def _post(last_s: Any, last_m: Any, ql_p_d: Any, lm_w: Any) -> Tuple[Any, Any, Any]:
+            if use_vsh:
+                first_toks = _argmax_vsh_p(last_s, lm_w).astype(xp.int32)
+            else:
+                first_toks = mod_sampling.greedy_sample_chunked_jax(last_s, lm_w).astype(xp.int32)
             if not with_propose:
                 return first_toks, xp.zeros((1,), xp.int32), xp.zeros((1,), xp.float32)
             inj = xp.where(ql_p_d[:cb_i] > 0, first_toks, xp.int32(0))
@@ -478,7 +518,7 @@ def _get_post_bridge_fn(face: Any, cb: int, bucket: int, expect: int, *, with_pr
             return first_toks, tok0_d, pad_m
 
         out_sh = (face._repl, face._repl, face._shard_b) if with_propose else (face._repl, face._repl, face._repl)
-        fn = face._jax.jit(_post, out_shardings=out_sh)
+        fn = jax.jit(_post, out_shardings=out_sh)
         face._greedy_jits[key] = fn
     return fn
 
@@ -554,8 +594,9 @@ def _commit_and_propose_device_locked(
         samp, mout, _, _ = face._run(cb, cqb, view_c, 0, mi_dev, mm_embeds=mm_emb, mm_mask=mm_msk)
         if cb == bucket:
             br_fn = get_single_bridge_fn(face, cb, cqb, bucket, face.p_max, with_propose=(steps > 0))
+            lm_w_arg = face._head_sampler.weight if ("_head_sampler" in dir(face) and face._head_sampler is not None and face._head_sampler.mode == "vocab_sharded") else face._lm_head_nk
             last_s_pad, last_m_pad, first_pad, p_tok_d, p_pos_d, p_kvl_d, p_ql_d, m_prop = br_fn(
-                samp, mout, view_c.seq_lens_d, view_c.q_lens_d, face._lm_head_nk,
+                samp, mout, view_c.seq_lens_d, view_c.q_lens_d, lm_w_arg,
             )
             last_s_dev, last_m_dev, first_toks = _slice_batch(last_s_pad, batch), _slice_batch(last_m_pad, batch), _slice_batch(first_pad, batch)
             if steps == 0:
@@ -598,7 +639,8 @@ def _commit_and_propose_device_locked(
     view_p = face._stage_view(bucket, 1, [0] * batch, kvl_c, kvl_c, [1] * batch, tables, slots=state_slots) if steps > 0 else None
     ql_p_d = (face._place_repl(view_p.q_lens_d) if not mtp_mod._is_jax_array(view_p.q_lens_d) else view_p.q_lens_d) if view_p is not None else jax.jit(lambda: xp.zeros((1,), xp.int32), out_shardings=face._repl)()
     post_fn = _get_post_bridge_fn(face, cb, bucket, expect, with_propose=(steps > 0))
-    first_pad, tok0_d, m_prop = post_fn(last_s_pad, last_m_pad, ql_p_d, face._lm_head_nk)
+    lm_w_post = face._head_sampler.weight if ("_head_sampler" in dir(face) and face._head_sampler is not None and face._head_sampler.mode == "vocab_sharded") else face._lm_head_nk
+    first_pad, tok0_d, m_prop = post_fn(last_s_pad, last_m_pad, ql_p_d, lm_w_post)
     last_s_dev, last_m_dev, first_toks = _slice_batch(last_s_pad, batch), _slice_batch(last_m_pad, batch), _slice_batch(first_pad, batch)
     if steps == 0:
         return mtp_mod.MtpRoundResult(last_s_dev, [], last_m_dev, first_toks[:, None], None, kvl_c, hidden_lens=ql, draft_ids_device=first_toks[:, None]), first_toks, None, None
@@ -614,11 +656,17 @@ def _commit_and_propose_device_locked(
 
 def resolve_qwen38_lm_head(runner: Any) -> Tuple[Any, Any]:
     if runner._mtp_device_obj is not None:
-        repl = runner._mtp_device_obj._repl if "_repl" in dir(runner._mtp_device_obj) else None
-        return runner._mtp_device_obj._lm_head_nk, repl
+        mtp_obj = runner._mtp_device_obj
+        repl = mtp_obj._repl if "_repl" in dir(mtp_obj) else None
+        if mtp_obj._lm_head_nk is not None:
+            return mtp_obj._lm_head_nk, repl
+        if runner._seg_weights is None and mtp_obj._lm_head_host is not None and "_place_repl" in dir(mtp_obj):
+            return mtp_obj._place_repl(mtp_obj._lm_head_host), repl
     if runner._decode_rs is not None:
         repl = runner._decode_rs._repl
         if runner._seg_weights is not None and runner._seg_weights.has_lm_head():
+            if runner._decode_rs._opts.lm_head_mode == "vocab_sharded":
+                return runner._seg_weights.lm_head(), repl
             lm_w = runner._lm_head_repl.setdefault(id(repl), runner._decode_rs._put(runner._seg_weights.lm_head(), repl))
             return lm_w, repl
         if runner.qwen38_config is not None and runner.qwen38_config.tie_word_embeddings:
@@ -690,7 +738,12 @@ def build_qwen38_step_output(
         lm_w, out_sharding = resolve_qwen38_lm_head(runner)
         logits_out = sampled_out = None
         if want_sampled:
-            sampled_out = mod_sampling.compiled_greedy_sample_chunked(sample_lm, lm_w, out_sharding=out_sharding)
+            ds = runner._decode_rs
+            head_s = ds.resolve_head_sampler(lm_w) if (ds is not None and "resolve_head_sampler" in dir(ds)) else None
+            if head_s is not None and head_s.mode == "vocab_sharded":
+                sampled_out = head_s.sample_greedy(sample_lm)
+            else:
+                sampled_out = mod_sampling.compiled_greedy_sample_chunked(sample_lm, lm_w, out_sharding=out_sharding)
         else:
             logits_out = mod_sampling.compiled_lm_head_logits(sample_lm, lm_w, out_sharding=out_sharding)
         _maybe_update_future_map(runner, sample, inputs, n_seq, mode)

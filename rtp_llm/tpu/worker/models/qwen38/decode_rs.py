@@ -7,13 +7,14 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 
 from rtp_llm.tpu.worker.core.fixed_block_table import FixedBlockTableSSOT, PoolSSOTSpec
 from rtp_llm.tpu.worker.modules.attention import gdn_kda
-from rtp_llm.tpu.worker.modules.base import multimodal, norms, ple as ple_mod, rope as rope_mod
+from rtp_llm.tpu.worker.modules.base import multimodal, norms, ple as ple_mod, rope as rope_mod, sharded_head
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
 from rtp_llm.tpu.worker.runtime import aot_compile, layer_compile, pd_wire, spmd_mesh, spmd_runner
 from rtp_llm.tpu.worker.weights import ple_device, quant_bind as qbind, spec_bind as sbind
 from rtp_llm.tpu.worker.weights.peer_clone import SpmdScanWeightsPack
 
-from . import pool_sharding, rs_layout, warmup_plan
+from . import decode_exec, decode_host_stage, decode_pool_merge, decode_qsa, pool_sharding, rs_layout, rs_rollback, warmup_plan
+from .decode_opts import Qwen38DecodeOpts, parse_decode_opts
 from .batch_types import (
     QsaLayerWeights,
     SegmentBatch,
@@ -58,107 +59,8 @@ class DecodeCompileKey(NamedTuple):
     has_ragged: bool = False
 
 
-def _qsa_step(
-    jax: Any, jnp: Any, lax: Any, cfg: Qwen38FlashNextConfig, wq: QsaLayerWeights, mixed: Any, qk_p: Any, qv_p: Any, qi_p: Any, qr_p: Any, *,
-    pos: Any, kvl: Any, pages2: Any, tok_rows: Any, slots: Any, b: int, q: int, nb_max: int, pt: int, pb: int,
-    f8_qi: Any, f8_o: Any, rope_pos: Any = None, open_blk_pos0: Any = None, capture_tok0: bool = False, q_valid: Any = None,
-) -> Any:
-    ht, kvh, d, ni, di = int(cfg.num_attention_heads), int(cfg.num_key_value_heads), int(cfg.head_dim), int(cfg.indexer_n_heads), int(cfg.indexer_head_dim)
-    c, k_top = int(cfg.indexer_compress_ratio), min(int(cfg.indexer_block_topk), int(nb_max))
-    _, q_idx, q_attn, gate, k_n, v_n, r_n = _qsa_project(jax, jnp, lax, cfg, wq, mixed, f8_qi, decode_fp8=True)
-    pos_b = pos.reshape(b, q)
-    if q_valid is not None:
-        qv_32 = jnp.asarray(q_valid, jnp.int32)
-        tok_mask_bq = jnp.arange(q, dtype=jnp.int32)[None, :] < qv_32[:, None]
-        tok_mask = tok_mask_bq.reshape(b * q)
-        tok_rows_w = jnp.where(tok_mask, tok_rows, jnp.int32((int(qk_p.shape[0]) - 1) * int(pt)))
-        pos_b = jnp.where(tok_mask_bq, pos_b, jnp.int32(-1))
-        now = kvl + qv_32
-    else:
-        tok_mask_bq, tok_rows_w, qv_32, now = None, tok_rows, None, kvl + q
-    rp_b = rope_pos.reshape(3, b, q) if rope_pos is not None else None
-    cq, sq = _mrope_cos_sin(jnp, rp_b if rp_b is not None else pos_b, cfg, is_3d=(rp_b is not None))
-    q_idx_r = rope_mod.apply_partial_rope(q_idx.reshape(b, q, ni, di), cq, sq, jnp=jnp)
-    q_r = rope_mod.apply_partial_rope(q_attn.reshape(b, q, ht, d), cq, sq, jnp=jnp)
-    k_n_rot = rope_mod.apply_partial_rope(k_n.reshape(b, q, kvh, d), cq, sq, jnp=jnp).reshape(b * q, kvh, d)
-    if tok_mask_bq is not None:
-        tm3 = tok_mask[:, None, None]
-        k_n_rot = jnp.where(tm3, k_n_rot.astype(qk_p.dtype), jnp.zeros((), qk_p.dtype))
-        v_n_w = jnp.where(tm3, v_n.astype(qv_p.dtype), jnp.zeros((), qv_p.dtype))
-    else:
-        k_n_rot, v_n_w = k_n_rot.astype(qk_p.dtype), v_n.astype(qv_p.dtype)
-    kf_p, vf_p = qk_p.reshape(-1, kvh, d).at[tok_rows_w].set(k_n_rot), qv_p.reshape(-1, kvh, d).at[tok_rows_w].set(v_n_w)
-    qk_n, qv_n = kf_p.reshape(qk_p.shape), vf_p.reshape(qv_p.shape)
-    b0, cap = kvl // c, (q + c - 1) // c
-    qr_prev = jnp.where((slots > 0)[:, None, None], qr_p[slots].astype(jnp.bfloat16), jnp.zeros((), jnp.bfloat16))
-    staged = jnp.concatenate([qr_prev, r_n.reshape(b, q, di).astype(jnp.bfloat16)], axis=1)
-    btok = (b0[:, None, None] + jnp.arange(cap, dtype=jnp.int32)[None, :, None]) * c + jnp.arange(c, dtype=jnp.int32)[None, None, :]
-    sidx = jnp.clip(jnp.where(btok < kvl[:, None, None], btok - b0[:, None, None] * c, btok - kvl[:, None, None] + c), 0, c + q - 1)
-    pooled = norms.zero_centered_rms_norm(
-        jnp.mean(jnp.take_along_axis(staged[:, None, :, :], jnp.broadcast_to(sidx[..., None], (b, cap, c, di)), axis=2).astype(jnp.float32), axis=2),
-        wq.indexer.k_layernorm, out_dtype=jnp.float32, jnp=jnp, lax=lax,
-    )
-    bidx = b0[:, None] + jnp.arange(cap, dtype=jnp.int32)[None, :]
-    blk_pos = bidx * c
-    if rp_b is not None:
-        in_step, off_in = (blk_pos >= kvl[:, None]) & (blk_pos < now[:, None]), jnp.clip(blk_pos - kvl[:, None], 0, q - 1)
-        pos_step = rp_b[:, jnp.arange(b, dtype=jnp.int32)[:, None], off_in]
-        ob0 = open_blk_pos0.reshape(3, b) if open_blk_pos0 is not None else rp_b[:, :, 0]
-        cb, sb = _mrope_cos_sin(jnp, jnp.where(in_step[None, :, :], pos_step, ob0[:, :, None]), cfg, is_3d=True)
-    else:
-        cb, sb = _mrope_cos_sin(jnp, blk_pos, cfg, is_3d=False)
-    prot, bf_p = rope_mod.apply_partial_rope(pooled[:, :, None, :], cb, sb, jnp=jnp)[:, :, 0, :], qi_p.reshape(-1, di)
-    brows = (pages2[jnp.arange(b, dtype=jnp.int32)[:, None], bidx // pb] * pb + (bidx % pb)).reshape(-1)
-    bf_p = bf_p.at[brows].set(jnp.where((((bidx * c + c) <= now[:, None]) & (slots[:, None] > 0)).reshape(-1)[:, None], prot.reshape(-1, di).astype(bf_p.dtype), bf_p[brows]))
-    qi_n = bf_p.reshape(qi_p.shape)
-    tail = (now // c)[:, None] * c + jnp.arange(c, dtype=jnp.int32)[None, :]
-    tidx = jnp.clip(jnp.where(tail < kvl[:, None], tail - b0[:, None] * c, tail - kvl[:, None] + c), 0, c + q - 1)
-    qr_n = qr_p.at[slots].set(jnp.where((tail < now[:, None])[:, :, None], jnp.take_along_axis(staged, jnp.broadcast_to(tidx[..., None], (b, c, di)), axis=1), jnp.zeros((), staged.dtype)).astype(qr_p.dtype))
-    qr_t0 = qr_n
-    if capture_tok0:
-        now0 = kvl + (jnp.minimum(qv_32, jnp.int32(1)) if qv_32 is not None else 1)
-        staged0 = jnp.concatenate([qr_prev, r_n.reshape(b, q, di)[:, :1].astype(jnp.bfloat16)], axis=1)
-        tail0 = (now0 // c)[:, None] * c + jnp.arange(c, dtype=jnp.int32)[None, :]
-        tidx0 = jnp.clip(jnp.where(tail0 < kvl[:, None], tail0 - b0[:, None] * c, tail0 - kvl[:, None] + c), 0, c)
-        qr_t0 = qr_p.at[slots].set(jnp.where((tail0 < now0[:, None])[:, :, None], jnp.take_along_axis(staged0, jnp.broadcast_to(tidx0[..., None], (b, c, di)), axis=1), jnp.zeros((), staged0.dtype)).astype(qr_p.dtype))
-    q_5d = jnp.asarray(q_r, jnp.bfloat16).reshape(b, q, kvh, ht // kvh, d)
-    _sm = lambda a: (e := jnp.exp(a - jnp.max(a, axis=-1, keepdims=True))) / jnp.maximum(jnp.sum(e, axis=-1, keepdims=True), jnp.float32(1e-30))
-    if int(nb_max) <= int(cfg.indexer_block_topk):
-        w_len = int(pages2.shape[1]) * pt
-        kr_raw, vs_raw, tpos = qk_n[pages2].reshape(b, w_len, kvh, d), qv_n[pages2].reshape(b, w_len, kvh, d), jnp.arange(w_len, dtype=jnp.int32)
-        ok = (tpos[None, None, :] <= pos_b[:, :, None]) & (tpos[None, None, :] < now[:, None, None])
-        if tok_mask_bq is not None:
-            ok = ok & tok_mask_bq[:, :, None]
-        ok_kv = jnp.any(ok, axis=1)[:, :, None, None]
-        kr = jnp.where(ok_kv, jnp.asarray(kr_raw, jnp.bfloat16), jnp.zeros((), jnp.bfloat16))
-        vs = jnp.where(ok_kv, jnp.asarray(vs_raw, jnp.bfloat16), jnp.zeros((), jnp.bfloat16))
-        attn = jnp.where(ok[:, None, :, None, :], lax.dot_general(q_5d, kr, (((4,), (3,)), ((0, 2), (0, 2))), preferred_element_type=jnp.float32) * jnp.float32(d ** -0.5), jnp.finfo(jnp.float32).min)
-        out = lax.dot_general(_sm(attn).astype(jnp.bfloat16), vs, (((4,), (1,)), ((0, 1), (0, 2))), preferred_element_type=jnp.float32).transpose(0, 2, 1, 3, 4).reshape(b * q, ht * d)
-    else:
-        ba, off_c = jnp.arange(int(nb_max), dtype=jnp.int32), jnp.arange(c, dtype=jnp.int32)
-        ok_blk = (ba * c + c - 1)[None, None, :] <= pos_b[:, :, None]
-        if tok_mask_bq is not None:
-            ok_blk = ok_blk & tok_mask_bq[:, :, None]
-        idx_k = bf_p[pages2[:, ba // pb] * pb + (ba % pb)].astype(jnp.bfloat16)
-        idx_k = jnp.where(jnp.any(ok_blk, axis=1)[:, :, None], idx_k, jnp.zeros((), jnp.bfloat16))
-        sc = jnp.sum(jnp.maximum(lax.dot_general(jnp.asarray(q_idx_r, jnp.bfloat16), idx_k, (((3,), (2,)), ((0,), (0,))), preferred_element_type=jnp.float32), jnp.float32(0.0)), axis=2) * jnp.float32(di ** -0.5)
-        tv, order = lax.top_k(jnp.where(ok_blk, sc, jnp.float32(-1e9)), k_top)
-        sel = jnp.where(tv > jnp.float32(-1e8), order, jnp.int32(-1))
-        st_tok, tt_tok = (sel[..., None] * c + off_c[None, None, None, :]).reshape(b, q, k_top * c), ((pos_b + 1) // c * c)[:, :, None] + off_c[None, None, :]
-        ok = jnp.concatenate([((sel[..., None] >= 0) & ((sel[..., None] * c + off_c) <= pos_b[:, :, None, None]) & ((sel[..., None] * c + off_c) < now[:, None, None, None])).reshape(b, q, k_top * c), (tt_tok <= pos_b[:, :, None]) & (tt_tok < now[:, None, None])], axis=-1)
-        if tok_mask_bq is not None:
-            ok = ok & tok_mask_bq[:, :, None]
-        tok = jnp.where(ok, jnp.concatenate([st_tok, tt_tok], axis=-1), jnp.int32(0))
-        pt_ix = pages2[jnp.arange(b, dtype=jnp.int32)[:, None, None], tok // pt] * pt + (tok % pt)
-        ok_kv = ok[:, :, :, None, None]
-        kr = jnp.where(ok_kv, jnp.asarray(kf_p[pt_ix], jnp.bfloat16), jnp.zeros((), jnp.bfloat16))
-        vs = jnp.where(ok_kv, jnp.asarray(vf_p[pt_ix], jnp.bfloat16), jnp.zeros((), jnp.bfloat16))
-        attn = jnp.where(ok[:, :, None, None, :], lax.dot_general(q_5d, kr, (((4,), (4,)), ((0, 1, 2), (0, 1, 3))), preferred_element_type=jnp.float32) * jnp.float32(d ** -0.5), jnp.finfo(jnp.float32).min)
-        out = lax.dot_general(_sm(attn).astype(jnp.bfloat16), vs, (((4,), (2,)), ((0, 1, 2), (0, 1, 3))), preferred_element_type=jnp.float32).reshape(b * q, ht * d)
-    has_ok = jnp.any(ok, axis=-1, keepdims=True).reshape(b * q, 1)
-    out = jnp.where(has_ok, out, jnp.zeros_like(out))
-    proj_o = _linear(lax, jnp, out.astype(jnp.bfloat16) * norms.sigmoid(gate, jnp=jnp).astype(jnp.bfloat16), wq.o_proj, f8_o)
-    return (proj_o, qk_n, qv_n, qi_n, qr_n, qr_t0) if capture_tok0 else (proj_o, qk_n, qv_n, qi_n, qr_n)
+_qsa_step = decode_qsa.qsa_step
+_merge_dp_pool = decode_pool_merge.merge_dp_pool
 
 
 def _pack_rs_mm(batch: Any, bucket: int, q: int, n: int, hidden: int) -> Tuple[Any, Any]:
@@ -169,18 +71,6 @@ def _pack_rs_mm(batch: Any, bucket: int, q: int, n: int, hidden: int) -> Tuple[A
     return multimodal.scatter_mm_slices_np(batch.mm_features, batch.mm_feature_locs, (int(n), b_loc * int(q)), int(hidden), placements)
 
 
-def _merge_dp_pool(lax: Any, jnp: Any, n: int, po: Any, pn: Any, guard_slot0: bool) -> Any:
-    if guard_slot0:
-        pn = pn.at[0].set(po[0])
-    if n <= 1:
-        return pn
-    if pn.dtype == jnp.float8_e4m3fn:
-        d_i32 = (lax.bitcast_convert_type(po, jnp.uint8) ^ lax.bitcast_convert_type(pn, jnp.uint8)).astype(jnp.int32)
-        m_u8 = lax.psum(d_i32, _RS_AXIS).astype(jnp.uint8)
-        return lax.bitcast_convert_type(lax.bitcast_convert_type(po, jnp.uint8) ^ m_u8, pn.dtype)
-    return lax.psum(pn - po, _RS_AXIS) + po
-
-
 class Qwen38RegimeSDecode:
     def __init__(
         self, cfg: Qwen38FlashNextConfig, store: Any, weights: Any, ple_prefix_fn: Any = None, *,
@@ -189,12 +79,13 @@ class Qwen38RegimeSDecode:
         buckets: Optional[Sequence[int]] = None, aot_on: bool = False, cuda_graph_on: bool = False,
         devices: Any = None, dense_fp8_weights: Optional[bool] = None,
         ple_history: Optional[Dict[int, List[int]]] = None, ssot: Optional[Any] = None, p_max: Optional[int] = None,
-        warmup_long_pps: Optional[Sequence[int]] = None,
+        warmup_long_pps: Optional[Sequence[int]] = None, opts: Optional[Any] = None,
     ) -> None:
         del ple_prefix_fn, alloc, ple_history, warmup_long_pps
         if int(n) < 1:
             raise ValueError(f"Qwen38RegimeSDecode requires n >= 1, got {n}")
         self._cfg, self._store, self._weights = cfg, store, weights
+        self._opts = opts if type(opts) is Qwen38DecodeOpts else parse_decode_opts(opts)
         self._n, self._moe_chunk, self._dense_fp8_weights = int(n), moe_chunk, dense_fp8_weights
         self._kv_num_blocks, self._page_tokens = int(kv_num_blocks), int(page_tokens)
         self._state_slots, self._ple_slots, self._pad_page = int(state_slots), int(ple_slots), int(kv_num_blocks) - 1
@@ -214,7 +105,15 @@ class Qwen38RegimeSDecode:
         self._row_gather_cache: Dict[Any, Any] = {}
         self._shard_row_gather_cache: Dict[Any, Any] = {}
         self._cross_mesh_jits: Dict[Any, Any] = {}
-        self._verify_rb, self._ep_req = RsVerifyRollback(), (bool(ep) and self._n >= 2)
+        self._bt_slice_jits: Dict[Any, Any] = {}
+        self._verify_rb = rs_rollback.make_verify_rollback(self._opts.verify_rollback)
+        self._rb = self._verify_rb
+        self._merge = None
+        self._exec = None
+        self._stage = None
+        self._head = None
+        self._pools_pinned = False
+        self._ep_req = bool(ep) and self._n >= 2
         self._layer_w: Any = ()
         self._layer_w_specs: Any = ()
         self._layer_sigs: Any = ()
@@ -252,6 +151,16 @@ class Qwen38RegimeSDecode:
         self._ep_gmm_fn = qbind.make_ep_gmm(self._gmm_fn, jax, lax, jnp, self._n, self._e_l, is_nvfp4=bool(cfg.is_nvfp4)) if (self._ep_active and self._gmm_fn is not None) else None
         self._aot = aot_compile.AotDispatcher() if self._aot_on else None
         self._layer_exec = self.layer_exec = layer_compile.CompiledLayerExecutor(jax=jax, aot_dispatcher=self._aot, extra_compiler_options=_qwen38_tpu_step_opts(jax, jnp), label="qwen38_decode")
+        self._exec = decode_exec.make_decode_executor(self._opts.launch_fusion, jax, donate_enabled=True)
+        self._stage = decode_host_stage.make_host_stager(self._opts.host_stage_fast)
+
+    def resolve_head_sampler(self, lm_head_w: Any) -> Any:
+        if self._head is None and lm_head_w is not None:
+            mode = str(self._opts.lm_head_mode) if self._n > 1 else "replicated"
+            self._head = sharded_head.make_head_sampler(
+                mode, self._jax, lm_head_w, mesh=self._mesh, repl_sharding=self._repl, axis=_RS_AXIS,
+            )
+        return self._head
 
     def _effective_buckets(self) -> Tuple[int, ...]:
         return tuple(b for b in self._buckets if b % self._n == 0) or (self._n,)
@@ -355,6 +264,8 @@ class Qwen38RegimeSDecode:
             self._layer_exec._compiled.clear()
             self._compiled.clear()
             self._warmed_keys.clear()
+            if self._exec is not None:
+                self._exec.reset()
             if self._aot_on:
                 self._aot = self._layer_exec.aot = aot_compile.AotDispatcher()
 
@@ -422,6 +333,8 @@ class Qwen38RegimeSDecode:
         self._ple_on_device, self._ple_tbls, self._ple_dev_meta = self._resolve_ple_dev()
         self._layer_exec._jitted.clear()
         self._layer_exec._compiled.clear()
+        if self._exec is not None:
+            self._exec.reset()
         if self._aot_on:
             self._aot = self._layer_exec.aot = aot_compile.AotDispatcher()
         self._rebuild_group_meta()
@@ -436,8 +349,45 @@ class Qwen38RegimeSDecode:
     def embed_bf16(self) -> Any:
         return self._emb_stable if self._weights_ready else None
 
+    def _effective_p_max(self, batch: Any, q: int, p_max_ov: Optional[int] = None) -> int:
+        if p_max_ov is not None:
+            return int(p_max_ov)
+        if not self._opts.kv_len_buckets or batch is None:
+            return int(self._p_max)
+        max_kv = max((int(p) + int(q) for p in batch.seq_lens), default=1)
+        return rs_layout.select_kv_cap(self._opts.kv_len_buckets, max_kv, self._page_tokens, self._p_max)
+
+    def _select_pool_merge_mode(
+        self, sh_pool: bool, kvl_rows: Any, slots_rows: Any, pages2_rows: Any, *, q: int = 1,
+    ) -> str:
+        mode = str(self._opts.pool_merge)
+        if mode != "owner_local":
+            return mode
+        if not sh_pool:
+            return "write_set"
+        bpr = self._kv_num_blocks // self._n
+        spr = self._state_slots // self._n
+        aligned = rs_layout.row_rank_aligned(
+            bpr, spr, kvl_rows, slots_rows, pages2_rows, self._n,
+            page_tokens=self._page_tokens, pad_page=self._pad_page, q=q,
+        )
+        return "owner_local" if aligned else "write_set"
+
+    def _slice_bt_p(self, bt_d: Any, eff_p: int) -> Any:
+        if int(bt_d.shape[1]) == int(eff_p):
+            return bt_d
+        sh = pd_wire.arr_sharding(bt_d)
+        ck = (tuple(int(d) for d in bt_d.shape), int(eff_p), spmd_runner._sharding_key(sh))
+        fn = self._bt_slice_jits[ck] if ck in self._bt_slice_jits else None
+        if fn is None:
+            ep_i = int(eff_p)
+            fn = self._jax.jit(lambda x: x[:, :ep_i], out_shardings=sh)
+            self._bt_slice_jits[ck] = fn
+        return fn(bt_d)
+
     def _get_embed_fn(self, bucket: int, q: int, has_fmap: bool = False, has_mm: bool = False) -> Tuple[Tuple[Any, ...], Any]:
         key: Tuple[Any, ...] = ("decode", "embed", int(bucket), int(q)) if (not has_fmap and not has_mm) else ("decode", "embed", int(bucket), int(q), bool(has_fmap), bool(has_mm))
+        key = key + self._opts.compile_key_suffix()
 
         def _build() -> Any:
             jax, xp, lax, cfg, P, n = self._jax, self._xp, self._jax.lax, self._cfg, self._P, self._n
@@ -467,21 +417,29 @@ class Qwen38RegimeSDecode:
     def _build_group_raw(
         self, sig: Tuple[Tuple[bool, bool], ...], grp_w_specs: Tuple[Any, ...], bucket: int, q: int, ple_geom: Tuple[Any, ...],
         *, has_fresh: bool = True, capture_tok0: bool = False, has_ragged: bool = False, sharded_pool: bool = False,
+        pool_merge_mode: str = "legacy", p_max_ov: Optional[int] = None, capture_k: int = 0,
     ) -> Callable[..., Any]:
         jax, xp, lax, cfg, P, sc, n = self._jax, self._xp, self._jax.lax, self._cfg, self._P, self._scan_pack, self._n
         assert sc is not None
-        b_loc, qq, pp, pt = int(bucket) // n, int(q), self._p_max, self._page_tokens
+        b_loc, qq, pp, pt = int(bucket) // n, int(q), int(p_max_ov if p_max_ov is not None else self._p_max), self._page_tokens
         pb, ep_on, c_ep_set = pt // int(cfg.indexer_compress_ratio), int(sc.ep_sz) > 1, set(sc.c_ep_set)
         nb_max, c_rb, g_rb, q_rb, p_rb = pp * pb, sc.c_rb, sc.g_rb, sc.q_rb, sc.p_rb
         gmm, ple_on_dev, hidden, hc = (self._ep_gmm_fn if self._ep_active else self._gmm_fn), bool(self._ple_on_device), int(cfg.hidden_size), int(cfg.hc_count)
         ep_ax, ep_sz_v, has_gdn = (_RS_AXIS if self._ep_active else ""), (int(sc.ep_sz) if self._ep_active else 1), any(g for g, _ in sig)
-        cap_t0 = bool(capture_tok0) and qq > 1
+        cap_k = int(capture_k) if int(capture_k) > 1 and qq > 1 else 0
+        cap_t0 = bool(capture_tok0) and qq > 1 and cap_k == 0
+        has_cap = cap_t0 or (cap_k > 1)
+        mask_pad = bool(self._opts.mask_pad_rows)
+        lowtok_max = int(self._opts.lowtok_max_tokens)
+        merge_strat = decode_pool_merge.make_pool_merge_strategy(pool_merge_mode, sharded_pool=sharded_pool)
         _zf = lambda a, sl, fr, bz: a.at[sl].set(xp.where(fr.reshape((bz,) + (1,) * (a.ndim - 1)), xp.zeros((), a.dtype), a[sl]))
         pool_sp = P(_RS_AXIS) if sharded_pool else P()
         st_sp = tuple((((pool_sp,) if ple_on else ()) + ((pool_sp, pool_sp) if gdn_on else (pool_sp,) * 4)) for gdn_on, ple_on in sig)
-        st0_sp = tuple((((pool_sp,) if ple_on else ()) + ((pool_sp, pool_sp) if gdn_on else (pool_sp,))) for gdn_on, ple_on in sig)
+        cap_p = P(_RS_AXIS) if cap_k > 1 else pool_sp
+        st0_sp = tuple((((cap_p,) if ple_on else ()) + ((cap_p, cap_p) if gdn_on else (cap_p,))) for gdn_on, ple_on in sig)
         meta_sp = (P(), P(), P(), P(), P(), P(), P(_RS_AXIS), P(), P()) + ((P(_RS_AXIS),) if has_ragged else ())
         cpu_scan = (str(jax.default_backend()) == "cpu" and b_loc > 1)
+        kv_nb, st_sl = int(self._kv_num_blocks), int(self._state_slots)
 
         def _body(hc_c: Any, grp_st: Any, grp_w: Any, meta: Any) -> Any:
             bt_d, seq_lens_d, slots_d, fresh_d, rope_pos_d, open_blk_d, ple_s, p_sl_g, p_sc_g = meta[:9]
@@ -496,7 +454,12 @@ class Qwen38RegimeSDecode:
             rope_pos = lax.dynamic_slice(rope_pos_d, (0, r * xp.int32(b_loc), 0), (3, b_loc, qq))
             open_blk_pos0 = lax.dynamic_slice(open_blk_d, (0, r * xp.int32(b_loc)), (3, b_loc))
             ple_all = ple_s.reshape(ple_s.shape[1:])
-            full_st = tuple(tuple(lax.all_gather(a, _RS_AXIS, axis=0, tiled=True) for a in st_j) for st_j in grp_st) if sharded_pool else grp_st
+            full_st, _ = merge_strat.prepare_in(jax, lax, xp, n, r, grp_st, sig)
+            loc_slots, loc_pages2, _, _ = merge_strat.translate_local_indices(
+                xp, r, n, slots, pages2, pos, full_st[0][0], None, pt, kv_num_blocks=kv_nb, state_slots=st_sl,
+            )
+            loc_tok_rows = loc_pages2[xp.arange(b_loc * qq, dtype=xp.int32) // qq, pos // pt] * pt + (pos % pt)
+            loc_fresh = fresh & (loc_slots > 0)
 
             def _run_layers(hc_in: Any, st_in: Any, pos_i: Any, kvl_i: Any, pg_i: Any, tr_i: Any, sl_i: Any, fr_i: Any, ple_i: Any, rp_i: Any, ob_i: Any, qv_i: Any, bz: int) -> Any:
                 hf = xp.any(fr_i) if has_fresh else False
@@ -517,61 +480,75 @@ class Qwen38RegimeSDecode:
                             pe = ple_device.sharded_ple_lookup_body(xp, lax, ptbl_j, ple_i[ps], p_sc_g[j], rows_per_rank=rpr, pack_rows=pr_k, head_dim=hd_k, axis_name=_RS_AXIS, n_ranks=n, ple_dtype=pdt_k)
                         else:
                             pe = ple_i[ps]
-                        if cap_t0:
-                            hc_t0, pc_t0 = ple_mod.ple_batched_decode_step(xp, lax, cfg, p_rb(wp), hc_in.reshape(bz, qq, -1)[:, :1].reshape(bz, -1), pe.reshape(bz, qq, -1)[:, :1].reshape(bz, -1) if pe.ndim >= 2 else pe, pc_l, sl_i, b=bz, q=1)
-                            del hc_t0
-                            t0_parts = (pc_t0,)
-                        if qv_i is not None:
+                        if qv_i is not None or cap_k > 1:
                             hc_3, pe_3 = hc_in.reshape(bz, qq, -1), (pe.reshape(bz, qq, -1) if pe.ndim >= 2 else pe)
-                            pc_cur, hc_outs = pc_l, []
+                            pc_cur, hc_outs, pc_hist = pc_l, [], []
                             for s_t in range(qq):
                                 pe_s = pe_3[:, s_t : s_t + 1].reshape(bz, -1) if pe.ndim >= 2 else pe_3
                                 hc_s, pc_s = ple_mod.ple_batched_decode_step(xp, lax, cfg, p_rb(wp), hc_3[:, s_t : s_t + 1].reshape(bz, -1), pe_s, pc_cur, sl_i, b=bz, q=1)
                                 hc_outs.append(hc_s.reshape(bz, 1, -1))
-                                upd_s = (xp.int32(s_t) < qv_i) & (sl_i > 0)
-                                pc_cur = pc_cur.at[sl_i].set(xp.where(upd_s[:, None, None], pc_s[sl_i], pc_cur[sl_i]))
+                                if qv_i is not None:
+                                    upd_s = (xp.int32(s_t) < qv_i) & (sl_i > 0)
+                                    pc_cur = pc_cur.at[sl_i].set(xp.where(upd_s[:, None, None], pc_s[sl_i], pc_cur[sl_i]))
+                                else:
+                                    pc_cur = pc_s
+                                if cap_k > 1:
+                                    pc_hist.append(pc_cur[sl_i])
                             hc_in, pc_n = (hc_outs[0].reshape(bz * qq, -1) if qq == 1 else xp.concatenate(hc_outs, axis=1).reshape(bz * qq, -1)), pc_cur
+                            if cap_k > 1:
+                                t0_parts = (xp.stack(pc_hist, axis=1),)
                         else:
+                            if cap_t0:
+                                hc_t0, pc_t0 = ple_mod.ple_batched_decode_step(xp, lax, cfg, p_rb(wp), hc_in.reshape(bz, qq, -1)[:, :1].reshape(bz, -1), pe.reshape(bz, qq, -1)[:, :1].reshape(bz, -1) if pe.ndim >= 2 else pe, pc_l, sl_i, b=bz, q=1)
+                                del hc_t0
+                                t0_parts = (pc_t0,)
                             hc_in, pc_n = ple_mod.ple_batched_decode_step(xp, lax, cfg, p_rb(wp), hc_in, pe, pc_l, sl_i, b=bz, q=qq)
                         ple_out = (pc_n,)
                     mx, inj_a = hyper_conn.hc_before_bf16(xp, lax, hc_in, a_hc, hidden, hc)
                     if gdn_on:
                         gc_l, gr_l = lax.cond(hf, lambda op: (_zf(op[0], sl_i, fr_i, bz), _zf(op[1], sl_i, fr_i, bz)), lambda op: op, (st_j[s_off], st_j[s_off + 1])) if has_fresh else (st_j[s_off], st_j[s_off + 1])
-                        gres = _gdn_step(jax, xp, lax, cfg, g_rb(wa), mx, gc_l, gr_l, sl_i, b=bz, q=qq, f8_qz=_f8_pair_1l(wf8a, 0), f8_o=_f8_pair_1l(wf8a, 1), gdn_meta=gdn_meta, capture_tok0=cap_t0, q_valid=qv_i)
+                        gres = _gdn_step(jax, xp, lax, cfg, g_rb(wa), mx, gc_l, gr_l, sl_i, b=bz, q=qq, f8_qz=_f8_pair_1l(wf8a, 0), f8_o=_f8_pair_1l(wf8a, 1), gdn_meta=gdn_meta, capture_tok0=cap_t0, q_valid=qv_i, capture_k=cap_k)
                         ao, gc_n, gr_n = gres[0], gres[1], gres[2]
                         st_upd = ple_out + (gc_n, gr_n)
-                        if cap_t0:
+                        if has_cap:
                             t0_parts = t0_parts + (gres[3], gres[4])
                     else:
                         qk_l, qv_l, qi_l = st_j[s_off], st_j[s_off + 1], st_j[s_off + 2]
                         qr_l = lax.cond(hf, lambda x: _zf(x, sl_i, fr_i, bz), lambda x: x, st_j[s_off + 3]) if has_fresh else st_j[s_off + 3]
-                        qres = _qsa_step(
+                        qres = decode_qsa.qsa_step(
                             jax, xp, lax, cfg, q_rb(wa), mx, qk_l, qv_l, qi_l, qr_l,
                             pos=pos_i, kvl=kvl_i, pages2=pg_i, tok_rows=tr_i, slots=sl_i, b=bz, q=qq,
-                            nb_max=nb_max, pt=pt, pb=pb, f8_qi=_f8_pair_1l(wf8a, 0), f8_o=_f8_pair_1l(wf8a, 1), rope_pos=rp_i, open_blk_pos0=ob_i, capture_tok0=cap_t0, q_valid=qv_i,
+                            nb_max=nb_max, pt=pt, pb=pb, f8_qi=_f8_pair_1l(wf8a, 0), f8_o=_f8_pair_1l(wf8a, 1), rope_pos=rp_i, open_blk_pos0=ob_i, capture_tok0=cap_t0, q_valid=qv_i, capture_k=cap_k,
                         )
                         ao, qk_n, qv_n, qi_n, qr_n = qres[0], qres[1], qres[2], qres[3], qres[4]
                         st_upd = ple_out + (qk_n, qv_n, qi_n, qr_n)
-                        if cap_t0:
+                        if has_cap:
                             t0_parts = t0_parts + (qres[5],)
                     hc_in = hyper_conn.hc_combine_bf16(xp, hc_in, ao, inj_a)
                     mx_m, inj_m = hyper_conn.hc_before_bf16(xp, lax, hc_in, m_hc, hidden, hc)
+                    rv_m = None
+                    if mask_pad:
+                        rv_b = (sl_i > 0)
+                        rv_tok = xp.repeat(rv_b, qq) if qq > 1 else rv_b
+                        if qv_i is not None:
+                            rv_tok = rv_tok & (xp.arange(qq, dtype=xp.int32)[None, :] < qv_i[:, None]).reshape(-1)
+                        rv_m = rv_tok
                     moe_o = moe_forward_qwen38(
                         jax, xp, lax, cfg, moe_w.gate, moe_w.shared, moe_w.shared_gate, b_l.w13_q, b_l.w2_q, b_l.w13_scale, b_l.w2_scale, mx_m,
                         ep_axis=ep_ax, ep_size=ep_sz_v, gmm_fn=gmm, fp8_sgu=_f8_pair_1l(wf8c, 0), fp8_sdn=_f8_pair_1l(wf8c, 1),
-                        quant_mode=b_l.quant_mode, phase="decode",
+                        quant_mode=b_l.quant_mode, phase="decode", row_valid=rv_m, lowtok_max_tokens=lowtok_max,
                     )
                     hc_in = hyper_conn.hc_combine_bf16(xp, hc_in, moe_o, inj_m)
                     out_st.append(st_upd)
-                    if cap_t0:
+                    if has_cap:
                         out_t0.append(t0_parts)
-                return (hc_in, tuple(out_st), tuple(out_t0)) if cap_t0 else (hc_in, tuple(out_st))
+                return (hc_in, tuple(out_st), tuple(out_t0)) if has_cap else (hc_in, tuple(out_st))
 
             _t0_slice = lambda st_t: tuple(((s[0],) if pl else ()) + ((s[1 if pl else 0], s[2 if pl else 1]) if gd else (s[(1 if pl else 0) + 3],)) for s, (gd, pl) in zip(st_t, sig))
             if not cpu_scan:
-                res_l = _run_layers(hc_c, full_st, pos, kvl, pages2, tok_rows, slots, fresh, ple_all, rope_pos, open_blk_pos0, ql_all, b_loc)
+                res_l = _run_layers(hc_c, full_st, pos, kvl, loc_pages2, loc_tok_rows, loc_slots, loc_fresh, ple_all, rope_pos, open_blk_pos0, ql_all, b_loc)
                 hc_out, fin_st = res_l[0], res_l[1]
-                fin_t0 = res_l[2] if cap_t0 else None
+                fin_t0 = res_l[2] if has_cap else None
             else:
                 ple_seq = ple_all.reshape(ple_all.shape[0], b_loc, qq, *ple_all.shape[2:]).swapaxes(0, 1) if ple_all.ndim >= 2 else xp.zeros((b_loc, 1), ple_all.dtype)
                 qv_seq = ql_all if ql_all is not None else xp.zeros((b_loc,), xp.int32)
@@ -579,6 +556,9 @@ class Qwen38RegimeSDecode:
                 def _scan_seq(carry: Any, seq_in: Tuple[Any, ...]) -> Tuple[Any, Any]:
                     hc_1, pos_1, kvl_1, pg_1, tr_1, sl_1, fr_1, ple_1, rp_1, ob_1, qv_1 = seq_in
                     qv_arg = qv_1[None] if ql_all is not None else None
+                    if cap_k > 1:
+                        hc_o, st_o, tk_j = _run_layers(hc_1, carry, pos_1, kvl_1[None], pg_1[None], tr_1, sl_1[None], fr_1[None], ple_1, rp_1[:, None, :], ob_1[:, None], qv_arg, 1)
+                        return st_o, (hc_o, tk_j)
                     if cap_t0:
                         st_c, t0_c = carry
                         hc_o, st_o, t0_j = _run_layers(hc_1, st_c, pos_1, kvl_1[None], pg_1[None], tr_1, sl_1[None], fr_1[None], ple_1, rp_1[:, None, :], ob_1[:, None], qv_arg, 1)
@@ -588,55 +568,59 @@ class Qwen38RegimeSDecode:
                     return st_o, hc_o
 
                 init_c = (full_st, _t0_slice(full_st)) if cap_t0 else full_st
-                fin_c, hc_o = lax.scan(_scan_seq, init_c, (hc_c.reshape(b_loc, qq, -1), pos.reshape(b_loc, qq), kvl, pages2, tok_rows.reshape(b_loc, qq), slots, fresh, ple_seq, rope_pos.swapaxes(0, 1), open_blk_pos0.swapaxes(0, 1), qv_seq))
-                hc_out = hc_o.reshape(b_loc * qq, -1)
-                fin_st, fin_t0 = (fin_c[0], fin_c[1]) if cap_t0 else (fin_c, None)
+                fin_c, scan_out = lax.scan(_scan_seq, init_c, (hc_c.reshape(b_loc, qq, -1), pos.reshape(b_loc, qq), kvl, loc_pages2, loc_tok_rows.reshape(b_loc, qq), loc_slots, loc_fresh, ple_seq, rope_pos.swapaxes(0, 1), open_blk_pos0.swapaxes(0, 1), qv_seq))
+                if cap_k > 1:
+                    hc_o, fin_k_s = scan_out
+                    hc_out = hc_o.reshape(b_loc * qq, -1)
+                    fin_st = fin_c
+                    fin_t0 = tuple(tuple(a.reshape((b_loc,) + tuple(int(d) for d in a.shape[2:])) for a in grp_a) for grp_a in fin_k_s)
+                else:
+                    hc_out = scan_out.reshape(b_loc * qq, -1)
+                    fin_st, fin_t0 = (fin_c[0], fin_c[1]) if cap_t0 else (fin_c, None)
 
-            def _slice_out(a: Any) -> Any:
-                if not sharded_pool:
-                    return a
-                loc = int(a.shape[0]) // n
-                return lax.dynamic_slice_in_dim(a, r * xp.int32(loc), loc, axis=0)
-
-            merged_st = tuple(
-                tuple(
-                    _slice_out(_merge_dp_pool(lax, xp, n, a0, a1, g0))
-                    for a0, a1, g0 in zip(st_0, st_1, ((True,) if ple_on else ()) + ((True, True) if gdn_on else (False, False, False, True)))
-                )
-                for (gdn_on, ple_on), st_0, st_1 in zip(sig, full_st, fin_st)
+            merged_st = merge_strat.merge_out(
+                lax, xp, n, r, sig, full_st, fin_st,
+                slots=slots, pages2=pages2, kvl=kvl, tok_rows=tok_rows,
+                q_valid=ql_all, b_loc=b_loc, q=qq, pt=pt, pb=pb, c=int(cfg.indexer_compress_ratio),
             )
-            if not cap_t0:
+            if not has_cap:
                 return hc_out, merged_st
             assert fin_t0 is not None
-            merged_t0 = tuple(
-                tuple(
-                    _slice_out(_merge_dp_pool(lax, xp, n, a0, a1, True))
-                    for a0, a1 in zip(t0_0, t0_1)
-                )
-                for t0_0, t0_1 in zip(_t0_slice(full_st), fin_t0)
-            )
+            if cap_k > 1:
+                return hc_out, merged_st, fin_t0
+            merged_t0 = merge_strat.merge_tok0(lax, xp, n, r, _t0_slice(full_st), fin_t0, slots)
             return hc_out, merged_st, merged_t0
 
-        out_sp = (P(_RS_AXIS), st_sp, st0_sp) if cap_t0 else (P(_RS_AXIS), st_sp)
+        out_sp = (P(_RS_AXIS), st_sp, st0_sp) if has_cap else (P(_RS_AXIS), st_sp)
         return spmd_mesh.shard_map_compat(jax, _body, mesh=self._mesh, in_specs=(P(_RS_AXIS), st_sp, grp_w_specs, meta_sp), out_specs=out_sp)
 
     def _get_group_fn(
         self, sig: Tuple[Tuple[bool, bool], ...], grp_w_specs: Tuple[Any, ...], bucket: int, q: int, ple_geom: Tuple[Any, ...],
         *, has_fresh: bool = True, capture_tok0: bool = False, has_ragged: bool = False, sharded_pool: bool = False,
+        pool_merge_mode: Optional[str] = None, p_max_ov: Optional[int] = None, capture_k: int = 0,
     ) -> Tuple[Tuple[Any, ...], Any]:
-        ck = DecodeCompileKey("decode", sig, int(bucket), int(q), int(self._p_max), bool(has_fresh), bool(capture_tok0 and int(q) > 1), bool(has_ragged))
+        eff_p = int(p_max_ov if p_max_ov is not None else self._p_max)
+        eff_merge = str(pool_merge_mode if pool_merge_mode is not None else self._opts.pool_merge)
+        eff_ck = int(capture_k) if (int(capture_k) > 1 and int(q) > 1) else 0
+        ck = DecodeCompileKey("decode", sig, int(bucket), int(q), eff_p, bool(has_fresh), bool(capture_tok0 and int(q) > 1 and eff_ck == 0), bool(has_ragged))
         key: Tuple[Any, ...] = (ck.phase, ck.group_sig, (ck.bucket, ck.q_len, ck.p_max))
         if not ck.has_fresh or ck.capture_tok0 or ck.has_ragged:
             key = key + (ck.has_fresh, ck.capture_tok0, ck.has_ragged)
         if sharded_pool:
             key = key + ("sharded_pool",)
+        if not self._opts.is_default() or eff_merge != "legacy" or eff_ck > 1:
+            key = key + self._opts.compile_key_suffix() + (eff_merge,) + (("cap_k", eff_ck) if eff_ck > 1 else ())
         return key, self._layer_exec.get_or_build(
-            key, lambda: self._build_group_raw(sig, grp_w_specs, bucket, q, ple_geom, has_fresh=ck.has_fresh, capture_tok0=ck.capture_tok0, has_ragged=ck.has_ragged, sharded_pool=sharded_pool),
+            key,
+            lambda: self._build_group_raw(
+                sig, grp_w_specs, bucket, q, ple_geom, has_fresh=ck.has_fresh, capture_tok0=ck.capture_tok0,
+                has_ragged=ck.has_ragged, sharded_pool=sharded_pool, pool_merge_mode=eff_merge, p_max_ov=eff_p, capture_k=eff_ck,
+            ),
             donate_argnums=(1,),
         )
 
     def _get_final_fn(self, bucket: int, q: int, capture_aux: bool) -> Tuple[Tuple[Any, ...], Any]:
-        key = ("decode", "final_norm", int(bucket), int(q), bool(capture_aux))
+        key = ("decode", "final_norm", int(bucket), int(q), bool(capture_aux)) + self._opts.compile_key_suffix()
 
         def _build() -> Any:
             jax, xp, lax, cfg, P, sc = self._jax, self._xp, self._jax.lax, self._cfg, self._P, self._scan_pack
@@ -721,6 +705,7 @@ class Qwen38RegimeSDecode:
         self, bucket: int, q: int, view: Any, ple_np: Any, rope_np: Any, open_np: Any, *,
         capture_aux: bool = False, future_token_map: Any = None, mm_embeds_stack: Any = None, mm_mask_stack: Any = None,
         has_fresh: bool = True, capture_tok0: bool = False, q_lens_stack: Any = None,
+        pool_merge_mode: Optional[str] = None, p_max_ov: Optional[int] = None, capture_k: int = 0,
     ) -> Any:
         np = _np()
         self.ensure_weights_placed(sync_store=self._should_sync_store())
@@ -731,35 +716,39 @@ class Qwen38RegimeSDecode:
         rp_dev = put_r(np.asarray(rope_np, np.int32).reshape(3, bucket, q))
         ob_dev = put_r(np.asarray(open_np, np.int32).reshape(3, bucket))
         ql_dev = put_b(q_lens_stack) if q_lens_stack is not None else None
-        cap_t0, has_rag, sh_pool = bool(capture_tok0 and int(q) > 1), (ql_dev is not None), self._store_pool_sharded()
+        cap_k = int(capture_k) if (int(capture_k) > 1 and int(q) > 1) else 0
+        cap_t0, has_rag, sh_pool = bool(capture_tok0 and int(q) > 1 and cap_k == 0), (ql_dev is not None), self._store_pool_sharded()
+        has_cap = cap_t0 or (cap_k > 1)
+        eff_p = int(p_max_ov if p_max_ov is not None else self._p_max)
+        eff_merge = str(
+            pool_merge_mode
+            if pool_merge_mode is not None
+            else ("write_set" if self._opts.pool_merge == "owner_local" else self._opts.pool_merge)
+        )
+        bt_dev = self._slice_bt_p(view.block_table_d, eff_p)
         has_fmap, has_mm = (future_token_map is not None), (mm_embeds_stack is not None and mm_mask_stack is not None)
-        ek, _ = self._get_embed_fn(bucket, q, has_fmap=has_fmap, has_mm=has_mm)
         e_head: Tuple[Any, ...] = (view.token_ids_d,)
         if has_fmap:
             e_head = e_head + (put_r(future_token_map),)
-        if has_mm:
-            h = self._layer_exec.call_executable(ek, e_head + (put_b(mm_embeds_stack), put_b(mm_mask_stack), self._emb_stable))
-        else:
-            h = self._layer_exec.call_executable(ek, e_head + (self._emb_stable,), aot_head=e_head, aot_stable=self._emb_stable, aot_tail=())
-        tok0_snaps: Optional[Dict[Tuple[str, int], Any]] = {} if cap_t0 else None
-        saved_sh = self._gather_store_for_decode() if not self._should_sync_store() else None
+        tok0_snaps: Optional[Dict[Tuple[str, int], Any]] = {} if has_cap else None
+        pin_pools = bool(self._opts.pin_pools_on_decode_mesh)
+        saved_sh = self._gather_store_for_decode() if (not self._should_sync_store() and not self._pools_pinned) else None
+        if pin_pools and not self._should_sync_store():
+            saved_sh = None
+            self._pools_pinned = True
         try:
-            for grp, (grp_w, grp_sp, p_geom, p_sl_g, p_sc_g) in zip(self._layer_groups, self._group_meta):
-                gk, _ = self._get_group_fn(grp.sig, grp_sp, bucket, q, p_geom, has_fresh=has_fresh, capture_tok0=cap_t0, has_ragged=has_rag, sharded_pool=sh_pool)
-                base_meta = (view.block_table_d, view.seq_lens_d, view.linear_slots_d, view.fresh_mask_d, rp_dev, ob_dev, p_dev, p_sl_g, p_sc_g)
-                meta_arg = base_meta + (ql_dev,) if has_rag else base_meta
-                gres = self._layer_exec.call_executable(gk, (h, self._group_state_rs(grp, self._store._by_kind, sharded_pool=sh_pool), grp_w, meta_arg))
-                h = gres[0]
-                self._put_group_state_rs(grp, gres[1], self._store._by_kind)
-                if tok0_snaps is not None:
-                    self._put_group_t0_rs(grp, gres[2], tok0_snaps)
+            sample, aux = self._exec.run_step(
+                self, bucket=bucket, q=q, eff_p=eff_p, eff_merge=eff_merge, sh_pool=sh_pool,
+                has_fresh=has_fresh, cap_t0=cap_t0, cap_k=cap_k, has_rag=has_rag, capture_aux=capture_aux,
+                has_fmap=has_fmap, has_mm=has_mm, e_head=e_head, mm_embeds_stack=mm_embeds_stack,
+                mm_mask_stack=mm_mask_stack, bt_dev=bt_dev, view=view, rp_dev=rp_dev, ob_dev=ob_dev,
+                p_dev=p_dev, ql_dev=ql_dev, tok0_snaps=tok0_snaps,
+            )
         finally:
             if saved_sh is not None:
-                self._restore_store_from_decode(saved_sh, tok0_snaps)
-        fk, _ = self._get_final_fn(bucket, q, capture_aux)
-        sample, aux = self._layer_exec.call_executable(fk, (h, self._m_flat_stable), aot_head=(h,), aot_stable=self._m_flat_stable, aot_tail=())
-        self._compiled.setdefault((int(bucket), int(q), self._p_max, bool(capture_aux)), time.perf_counter() - t0)
-        return (sample, aux, tok0_snaps) if cap_t0 else ((sample, aux) if capture_aux else sample)
+                self._restore_store_from_decode(saved_sh, tok0_snaps if cap_t0 else None)
+        self._compiled.setdefault((int(bucket), int(q), eff_p, bool(capture_aux)), time.perf_counter() - t0)
+        return (sample, aux, tok0_snaps) if has_cap else ((sample, aux) if capture_aux else sample)
 
     def _decode_form_ok(self, batch: SegmentBatch, q_all: Sequence[int], slots: Sequence[int]) -> Optional[Tuple[int, int]]:
         num_seqs = len(batch.seq_lens)
@@ -856,26 +845,32 @@ class Qwen38RegimeSDecode:
             return None
         bucket, q = geom
         self.ensure_weights_placed(sync_store=self._should_sync_store())
-        view, rope_cols, open_cols = self._stage_batch_view(batch, slots, bucket, q) if staged_view is None else (staged_view, *self._pack_rope_open(batch, slots, bucket, q))
-        mm_emb_s, mm_mask_s = _pack_rs_mm(batch, bucket, q, self._n, int(self._cfg.hidden_size))
-        ple_np = _pack_ple(self._cfg, self._layers, self._resolve_ple_prefix, batch, slots, bucket, q, self._n, on_device=self._ple_on_device)
+        staged = self._stage.stage_inputs(self, batch, slots, bucket, q, staged_view=staged_view)
+        view, rope_cols, open_cols, mm_emb_s, mm_mask_s, ple_np = staged
         if enumerating and q > 1:
             self._verify_rb.snapshot(self, _orig_batch if _orig_batch is not None else batch, slots, bucket, q)
         adv_b = _orig_batch if _orig_batch is not None else batch
-        for s_i in range(len(adv_b.seq_lens)):
-            lo, hi, sl = int(adv_b.cu_q[s_i]), int(adv_b.cu_q[s_i + 1]), int(slots[s_i])
-            rp_s, _ = self._store.resolve_seq_rope_positions(adv_b, s_i, sl)
-            self._store.advance_seq_rope_state(adv_b, s_i, sl, rp_s, compress_ratio=int(self._cfg.indexer_compress_ratio))
-            self._store.advance_ple_ctx(sl, adv_b.token_ids[lo:hi], fresh=(int(adv_b.seq_lens[s_i]) == 0))
-        has_fresh = any(int(v) == 0 for v in adv_b.seq_lens)
-        cap_t0 = enumerating and q > 1 and _orig_q_all is None and can_capture_tok0(self._jax, self._store._by_kind, self._n)
+        has_fresh = self._stage.advance_host_state(self, adv_b, slots)
+        use_per_tok = self._opts.verify_rollback == "per_token" and enumerating and q > 1
+        cap_k = q if use_per_tok else 0
+        cap_t0 = (not use_per_tok) and enumerating and q > 1 and _orig_q_all is None and can_capture_tok0(self._jax, self._store._by_kind, self._n)
         ql_stack = pack_q_lens_direct(self._n, bucket, _orig_q_all) if _orig_q_all is not None else None
+        eff_p = self._effective_p_max(adv_b, q)
+        pad_n = max(0, int(bucket) - len(batch.seq_lens))
+        kvl_rows = list(int(v) for v in batch.seq_lens) + [0] * pad_n
+        slots_rows = list(int(s) for s in slots[: len(batch.seq_lens)]) + [0] * pad_n
+        pages2_rows = list(batch.block_tables[: len(batch.seq_lens)]) + [() for _ in range(pad_n)]
+        eff_merge = self._select_pool_merge_mode(self._store_pool_sharded(), kvl_rows, slots_rows, pages2_rows, q=q)
         res = self._run_whole(
             bucket, q, view, ple_np, rope_cols, open_cols, capture_aux=capture_aux, future_token_map=future_token_map,
             has_fresh=has_fresh, capture_tok0=cap_t0, q_lens_stack=ql_stack,
+            pool_merge_mode=eff_merge, p_max_ov=eff_p, capture_k=cap_k,
             **({"mm_embeds_stack": mm_emb_s, "mm_mask_stack": mm_mask_s} if (mm_emb_s is not None and mm_mask_s is not None) else {}),
         )
-        if cap_t0:
+        if cap_k > 1:
+            sample, aux, k_snaps = res
+            self._verify_rb.attach_post_k(k_snaps, slots)
+        elif cap_t0:
             sample, aux, tok0_snaps = res
             self._verify_rb.attach_post_tok0(tok0_snaps)
         else:

@@ -234,11 +234,12 @@ def build_tp_dense_scan_pack(
     make_bound_fn: Callable[..., Any],
     jax: Any, lax: Any, jnp: Any, mesh: Any, cp_sz: int, tp_sz: int, ep_sz: int,
     P: Any, ep_axes: Tuple[Any, ...], dense_fp8: bool, devs: Sequence[Any], dev_key: Tuple[Any, ...],
-    is_tpu: bool, is_nvfp4: bool,
+    is_tpu: bool, is_nvfp4: bool, include_shared_local: bool = False,
 ) -> SpmdScanWeightsPack:
     scache: Dict[Any, Any] = {}
     tp_pack = tp_dense_sharding.build_tp_fp8_dense_stacks(
-        layers, mesh, P, tp_sz, jax, jnp, scache, cfg=cfg, dense_fp8=(is_tpu and dense_fp8),
+        layers, mesh, P, tp_sz, jax, jnp, scache, cfg=cfg,
+        dense_fp8=(is_tpu and dense_fp8), include_shared_local=include_shared_local,
     )
     e_l = int(cfg.num_experts) // max(1, int(ep_sz))
     repl_sh = jax.sharding.NamedSharding(mesh, P())
@@ -332,7 +333,9 @@ def build_tp_dense_scan_pack(
     c_specs = tuple(c_sp_ov[k] if k in c_sp_ov else (P(None, *ep_axes) if (ep_sz > 1 and k in c_ep_set) else P()) for k in range(len(c_st)))
     g_specs = tuple(g_sp_ov[k] if k in g_sp_ov else P() for k in range(len(g_st)))
     q_specs = tuple(q_sp_ov[k] if k in q_sp_ov else P() for k in range(len(q_st)))
-    fp8_c, fp8_g, fp8_q = tp_pack.fp8_c_stack, tp_pack.fp8_g_stack, tp_pack.fp8_q_stack
+    fp8_c = tp_pack.fp8_c_stack + tp_pack.shared_local_stack
+    fp8_c_sp = tp_pack.fp8_c_specs + tp_pack.shared_local_specs
+    fp8_g, fp8_q = tp_pack.fp8_g_stack, tp_pack.fp8_q_stack
     return SpmdScanWeightsPack(
         dev_key=dev_key, ep_sz=int(ep_sz), tp_sz=int(tp_sz), pre_stacked=True,
         c_stack=c_st, c_ep_set=tuple(sorted(c_ep_set)), c_rb=c_rb, c_specs=c_specs,
@@ -340,7 +343,7 @@ def build_tp_dense_scan_pack(
         q_stack=q_st, q_rb=q_rb, q_specs=q_specs,
         p_stack=p_st, p_rb=p_rb, p_specs=(P(),) * len(p_st),
         fp8_active=bool(fp8_c or fp8_g or fp8_q),
-        fp8_c_stack=fp8_c, fp8_c_specs=tp_pack.fp8_c_specs,
+        fp8_c_stack=fp8_c, fp8_c_specs=fp8_c_sp,
         fp8_g_stack=fp8_g, fp8_g_specs=tp_pack.fp8_g_specs,
         fp8_q_stack=fp8_q, fp8_q_specs=tp_pack.fp8_q_specs,
         m_flat=m_fl, m_rb=m_rb, m_specs=(P(),) * len(m_fl),

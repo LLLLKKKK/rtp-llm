@@ -69,6 +69,8 @@ class TpDenseStackPack(NamedTuple):
     qsa_specs: Tuple[Any, ...]
     qsa_kvi_sharded: bool
     tp_layers: Tuple[TpDenseShardedLayer, ...]
+    shared_local_stack: Tuple[Any, ...] = ()
+    shared_local_specs: Tuple[Any, ...] = ()
 
 
 def _array_ops(arr: Any) -> Tuple[Any, bool]:
@@ -430,6 +432,7 @@ def build_tp_fp8_dense_stacks(
     *,
     cfg: Any = None,
     dense_fp8: bool = True,
+    include_shared_local: bool = False,
 ) -> TpDenseStackPack:
     """Build per-layer and stacked TP-sharded BF16 + FP8 dense weights across ``layers``."""
     tp = max(1, int(tp_sz))
@@ -501,6 +504,14 @@ def build_tp_fp8_dense_stacks(
         q_q_st = q_kvi_st = q_o_st = ()
         q_specs, fp8_q, fp8_q_sp, kvi_sharded = (), (), (), False
 
+    shared_loc_st: Tuple[Any, ...] = ()
+    shared_loc_sp: Tuple[Any, ...] = ()
+    if include_shared_local and layers:
+        from rtp_llm.tpu.worker.modules.moe import shared_expert_local
+        pk = shared_expert_local.build_replicated_shared_pack(layers, mesh, P, jax, jnp, scache)
+        shared_loc_st = tuple(pk)
+        shared_loc_sp = (P(),) * 6
+
     return TpDenseStackPack(
         fp8_c_stack=fp8_c, fp8_c_specs=fp8_c_sp,
         fp8_g_stack=fp8_g, fp8_g_specs=fp8_g_sp,
@@ -509,6 +520,7 @@ def build_tp_fp8_dense_stacks(
         gdn_qkvz_stack=g_qz_st, gdn_ba_stack=g_ba_st, gdn_o_stack=g_o_st, gdn_specs=g_specs,
         qsa_q_stack=q_q_st, qsa_kvi_stack=q_kvi_st, qsa_o_stack=q_o_st, qsa_specs=q_specs,
         qsa_kvi_sharded=kvi_sharded, tp_layers=tuple(tp_layers),
+        shared_local_stack=shared_loc_st, shared_local_specs=shared_loc_sp,
     )
 
 

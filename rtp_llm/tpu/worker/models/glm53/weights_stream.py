@@ -284,10 +284,15 @@ def _stream_one_layer(src: Any, lid: int, geom: Glm53Geometry, lp: Glm53LayerPla
     return Glm53LayerJaxWeights(**common, router_w=rw, router_b=rb, w13=w13, w13_s=w13_s, w2=w2, w2_s=w2_s, sh_gate=sg, sh_gate_s=sgs, sh_up=su, sh_up_s=sus, sh_down=sd, sh_down_s=sds, sh_gu_dec=sgu, sh_gu_dec_s=sgus, sh_down_dec=sdn, sh_down_dec_s=sdns)
 
 
-def _load_top_tensor(src: remote_cache.TensorSource, name: str, *, mesh: Any, dev0: Any, use_tpu: bool, target_dt: Any) -> Any:
+def _load_top_tensor(src: remote_cache.TensorSource, name: str, *, mesh: Any, dev0: Any, use_tpu: bool, target_dt: Any, ep_ax: Any = None, shard_head: bool = False, head_dtype: str = "bf16") -> Any:
     if name not in src:
         return None
-    return _scatter_arr(_load_bf16_or_f32(src, name, dev0=dev0, use_tpu=use_tpu, target_dt=target_dt), name, mesh=mesh, tp_ax=None, ep_ax=None, dev0=dev0)
+    arr = _load_bf16_or_f32(src, name, dev0=dev0, use_tpu=use_tpu, target_dt=target_dt)
+    if shard_head and ep_ax is not None and mesh is not None:
+        from rtp_llm.tpu.worker.modules.base.head_ops import make_sharded_head
+
+        return make_sharded_head(arr, mesh, ep_ax, dtype=head_dtype).sharded_weight
+    return _scatter_arr(arr, name, mesh=mesh, tp_ax=None, ep_ax=None, dev0=dev0)
 
 
 def _local_expert_filter(geom: Glm53Geometry, *, mesh: Any, tp_ax: Optional[str], ep_ax: Any) -> Optional[FrozenSet[int]]:
@@ -347,14 +352,18 @@ def stream_spmd_weights(model_dir: str, geom: Glm53Geometry, lp: Glm53LayerPlan,
     dev0 = spmd_mesh.ensure_local_device(jax, primary_dev if primary_dev is not None else list(mesh.devices.flat)[0])
     w_dt = jnp.bfloat16 if use_tpu else jnp.float32
     layers = _stream_backbone_layers(src, geom, lp, ckpt_form, mesh=mesh, tp_ax=tp_ax, ep_ax=ep_ax, dev_of=lambda _lid: dev0, use_tpu=use_tpu, tag="glm53-stream")
+    from .decode_contracts import resolve_decode_tuning
+
+    dec_t = resolve_decode_tuning(cfg_map, dp_size=plan.dp_size)
     ld_e, ld_h = lp.stage_first or (include_mtp and lp.stage_last), lp.stage_last
+    sh_head = bool(dec_t.sharded_head and ep_ax is not None)
     stage_jw = Glm53StageJaxWeights(
         layers=layers,
         embed=_load_top_tensor(src, "model.embed_tokens.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt) if ld_e else None,
         final_norm=_load_top_tensor(src, "model.norm.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=jnp.float32) if ld_h else None,
-        lm_head=_load_top_tensor(src, "lm_head.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt) if ld_h else None,
+        lm_head=_load_top_tensor(src, "lm_head.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt, ep_ax=ep_ax, shard_head=sh_head, head_dtype=dec_t.head_dtype) if ld_h else None,
     )
-    stage_ps = build_jw_pspecs(stage_jw, tp_axis=tp_ax, ep_axis=ep_ax)
+    stage_ps = build_jw_pspecs(stage_jw, tp_axis=tp_ax, ep_axis=ep_ax, sharded_head=sh_head)
     gc.collect()
     return phase, stage_jw, stage_ps, ckpt_form
 
@@ -401,11 +410,30 @@ def stream_draft_weights(model_dir: str, geom: Glm53Geometry, lp: Glm53LayerPlan
             head_w_own = _scatter_arr(_load_bf16_or_f32(bsrc, f"{pre}shared_head.head.weight", dev0=dev0, use_tpu=use_tpu, target_dt=w_dt), "head_w", mesh=mesh, tp_ax=tp_ax, ep_ax=ep_ax, dev0=dev0)
         buf.clear()
         stio.trim_host_memory("glm53-stream-mtp")
+    from .decode_contracts import resolve_decode_tuning
+
+    dec_t = resolve_decode_tuning(cfg_map, dp_size=plan.dp_size)
+    sh_head = bool(dec_t.sharded_head and ep_ax is not None)
     assert layer_w is not None
     embed = spmd_mesh.zero_copy_mesh_alias(trunk_embed, mesh, ()) if trunk_embed is not None else _load_top_tensor(src, "model.embed_tokens.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt)
-    head_w = head_w_own if head_w_own is not None else (spmd_mesh.zero_copy_mesh_alias(trunk_head, mesh, ()) if trunk_head is not None else _load_top_tensor(src, "lm_head.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt))
+    if head_w_own is not None:
+        head_w = head_w_own
+        if sh_head:
+            from rtp_llm.tpu.worker.modules.base.head_ops import make_sharded_head
+
+            head_w = make_sharded_head(head_w, mesh, ep_ax, dtype=dec_t.head_dtype).sharded_weight
+    elif trunk_head is not None:
+        from jax.sharding import PartitionSpec as P
+
+        h_sp = P(ep_ax, None) if sh_head else ()
+        if type(trunk_head) is tuple:
+            head_w = (spmd_mesh.zero_copy_mesh_alias(trunk_head[0], mesh, (ep_ax, None) if sh_head else ()), spmd_mesh.zero_copy_mesh_alias(trunk_head[1], mesh, (ep_ax,) if sh_head else ()))
+        else:
+            head_w = spmd_mesh.zero_copy_mesh_alias(trunk_head, mesh, h_sp)
+    else:
+        head_w = _load_top_tensor(src, "lm_head.weight", mesh=mesh, dev0=dev0, use_tpu=use_tpu, target_dt=w_dt, ep_ax=ep_ax, shard_head=sh_head, head_dtype=dec_t.head_dtype)
     draft_jw = Glm53DraftJaxWeights(layer=layer_w, enorm=enorm, hnorm=hnorm, eh_proj=eh_proj, head_norm=head_norm, embed=embed, head_w=head_w)
-    draft_ps = build_jw_pspecs(draft_jw, tp_axis=tp_ax, ep_axis=ep_ax)
+    draft_ps = build_jw_pspecs(draft_jw, tp_axis=tp_ax, ep_axis=ep_ax, sharded_head=sh_head)
     gc.collect()
     return phase, draft_jw, draft_ps
 

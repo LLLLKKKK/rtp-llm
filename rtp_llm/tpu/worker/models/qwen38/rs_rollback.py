@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import gdn_kda
 from rtp_llm.tpu.worker.modules.base import linear as lin_mod, norms, ple as ple_mod
+from rtp_llm.tpu.worker.modules.gdn import state_rollback as gdn_rb
 from rtp_llm.tpu.worker.runtime import pd_wire, spmd_mesh
 
 from .batch_types import SegmentBatch, _linear, _np
@@ -45,6 +46,14 @@ class RsVerifyRollback:
         self._snap: Any = None
         self._copy_cache: Dict[Any, Any] = {}
         self._sel_cache: Dict[Any, Any] = {}
+        self._last_snap_bytes: int = 0
+        self._replay_count: int = 0
+
+    def snapshot_bytes(self) -> int:
+        return int(self._last_snap_bytes)
+
+    def replay_calls(self) -> int:
+        return int(self._replay_count)
 
     def snapshot(self, rs: Any, batch: Any, slots: Sequence[int], bucket: int, q: int) -> None:
         xp, st = rs._xp, rs._store
@@ -73,12 +82,17 @@ class RsVerifyRollback:
             snaps = dict(zip(s_keys, cfn(*s_arrs)))
         else:
             snaps = {}
+        self._last_snap_bytes = sum(int(a.size) * int(a.dtype.itemsize) for a in snaps.values())
         self._snap = (int(bucket), per, snaps, None)
 
     def attach_post_tok0(self, post_tok0: Optional[Dict[Tuple[str, int], Any]]) -> None:
         if self._snap is not None and post_tok0 is not None:
             s_bk, per, snaps, _ = self._snap
             self._snap = (s_bk, per, snaps, post_tok0)
+
+    def attach_post_k(self, post_k: Optional[Dict[Tuple[str, int], Any]], slot_order: Sequence[int]) -> None:
+        del post_k, slot_order
+        return None
 
     def _replay_q1(
         self, rs: Any, bucket: int, rejected: Dict[int, Tuple[_SlotVerifyRec, int]], slots: Sequence[int], batch: Any,
@@ -145,7 +159,9 @@ class RsVerifyRollback:
                 block_tables=bt_arr, linear_block_tables=sl_arr[:, None], t_bucket=bucket, s_bucket=bucket,
             )
             has_fr = any((int(rec.pre_kv) + sk) == 0 for _, rec in active)
-            rs._run_whole(bucket, 1, view, ple_st, rope_cols, open_cols, capture_aux=False, has_fresh=has_fr)
+            rep_out = rs._run_whole(bucket, 1, view, ple_st, rope_cols, open_cols, capture_aux=False, has_fresh=has_fr)
+            if "block_until_ready" in dir(rep_out):
+                rep_out.block_until_ready()
 
     def before_step(self, rs: Any, batch: Any, slots: Sequence[int], *, enumerating: bool) -> None:
         if self._snap is None:
@@ -248,8 +264,21 @@ class RsVerifyRollback:
                     st.mrope_delta[int(sl)], st.has_mrope_delta[int(sl)] = np.int32(dk), True
                 st.advance_ple_ctx(int(sl), (int(rec.token_ids[0]),), fresh=False)
         if replay_slots:
+            self._replay_count += 1
             need_bk = max(s_bk, max(1, -(-len(replay_slots) // rs._n)) * rs._n)
             self._replay_q1(rs, need_bk, replay_slots, slots, batch)
+
+
+def make_verify_rollback(mode: str) -> Any:
+    """Construct verification rollback strategy: ``legacy``, ``slot_snapshot``, or ``per_token``."""
+    m = str(mode)
+    if m == "legacy":
+        return RsVerifyRollback()
+    if m == "slot_snapshot":
+        return gdn_rb.SlotSnapshotRollback(RsVerifyRollback())
+    if m == "per_token":
+        return gdn_rb.PerTokenVerifyRollback()
+    raise ValueError(f"Unknown decode_verify_rollback={mode!r}")
 
 
 def can_capture_tok0(jax_mod: Any, store_by_kind: Optional[Mapping[str, Mapping[int, Any]]], n: int) -> bool:
@@ -351,7 +380,7 @@ def _gdn_core_step(
 def _gdn_step(
     jax: Any, jnp: Any, lax: Any, cfg: Qwen38FlashNextConfig, wg: Any, mixed: Any, conv_p: Any, rec_p: Any,
     slots: Any, *, b: int, q: int, f8_qz: Any, f8_o: Any, gdn_meta: Any,
-    capture_tok0: bool = False, q_valid: Any = None,
+    capture_tok0: bool = False, q_valid: Any = None, capture_k: int = 0,
 ) -> Any:
     nk, nv = int(cfg.linear_num_key_heads), int(cfg.linear_num_value_heads)
     dk, dv, ker = int(cfg.linear_key_head_dim), int(cfg.linear_value_head_dim), int(cfg.linear_conv_kernel_dim)
@@ -370,7 +399,13 @@ def _gdn_step(
     )
     v3 = conv_p.ndim == 3 and int(conv_p.shape[-1]) == cdim
     cn_t0, rn_t0 = conv_p, rec_p
-    if q_valid is not None:
+    cap_k = int(capture_k)
+    if cap_k > 1 and q > 1:
+        core, cn, rn, cn_t0, rn_t0 = gdn_rb.capture_per_token_gdn_step(
+            _gdn_core_step, jax, jnp, lax, wg, qkv, br, ar, conv_p, rec_p, slots,
+            b=b, q=q, nk=nk, nv=nv, dk=dk, dv=dv, ker=ker, cdim=cdim, v3=v3, q_valid=q_valid,
+        )
+    elif q_valid is not None:
         qkv_3, br_3, ar_3, qv_32 = qkv.reshape(b, q, cdim), br.reshape(b, q, nv), ar.reshape(b, q, nv), jnp.asarray(q_valid, jnp.int32)
         cn_cur, rn_cur, core_l = conv_p, rec_p, []
         for s_t in range(q):
@@ -389,7 +424,7 @@ def _gdn_step(
         core, cn, rn = _gdn_core_step(jax, jnp, lax, wg, qkv, br, ar, conv_p, rec_p, slots, b=b, q_len=q, nk=nk, nv=nv, dk=dk, dv=dv, ker=ker, cdim=cdim, v3=v3, gdn_meta=gdn_meta)
     gn = norms.gated_rms_norm(core.reshape(b * q, nv, dv), zr.reshape(b * q, nv, dv), wg.norm, gate_type=cfg.output_gate_type, out_dtype=jnp.float32, jnp=jnp, lax=lax)
     out = _linear(lax, jnp, gn.reshape(b * q, vdim), wg.out_proj, f8_o)
-    return (out, cn, rn, cn_t0, rn_t0) if capture_tok0 else (out, cn, rn)
+    return (out, cn, rn, cn_t0, rn_t0) if (capture_tok0 or (cap_k > 1 and q > 1)) else (out, cn, rn)
 
 
 __all__ = [
@@ -399,5 +434,6 @@ __all__ = [
     "_gdn_step",
     "build_ragged_pad_batch",
     "can_capture_tok0",
+    "make_verify_rollback",
     "pack_q_lens_direct",
 ]

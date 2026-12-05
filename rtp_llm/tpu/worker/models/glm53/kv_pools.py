@@ -45,6 +45,10 @@ class DsaBlockConfig:
     split_q_enabled: bool = False
     masked_dense_enabled: bool = False
     masked_dense_limits: Tuple[int, int] = (2048, 6144)
+    idx_kv_pages_per_block: Tuple[int, int, int] = (1, 1, 1)
+    idx_q_per_block: Tuple[int, int, int] = (0, 0, 0)
+    enable_early_exit: bool = False
+    dsa_tuner_enabled: bool = False
 
 
 def resolve_dsa_block_config(cfg_map: Optional[Mapping[str, Any]] = None, *, use_tpu: Optional[bool] = None) -> DsaBlockConfig:
@@ -56,7 +60,21 @@ def resolve_dsa_block_config(cfg_map: Optional[Mapping[str, Any]] = None, *, use
             use_tpu = False
     raw_lim = cfg["mla_masked_dense_limits"] if "mla_masked_dense_limits" in cfg else None
     limits = (int(raw_lim[0]), int(raw_lim[1])) if raw_lim is not None else (2048, 6144)
-    return DsaBlockConfig(batch_meta.resolve_flag(cfg, "mla_split_q", default=bool(use_tpu)).value, batch_meta.resolve_flag(cfg, "mla_masked_dense_prefill", default=bool(use_tpu)).value, limits)
+    raw_kvb = cfg["glm53_dsa_idx_kv_blocks"] if "glm53_dsa_idx_kv_blocks" in cfg and cfg["glm53_dsa_idx_kv_blocks"] is not None else (1, 1, 1)
+    kvb = (int(raw_kvb[0]), int(raw_kvb[1]), int(raw_kvb[2]))
+    raw_qb = cfg["glm53_dsa_idx_q_blocks"] if "glm53_dsa_idx_q_blocks" in cfg and cfg["glm53_dsa_idx_q_blocks"] is not None else (0, 0, 0)
+    qb = (int(raw_qb[0]), int(raw_qb[1]), int(raw_qb[2]))
+    early_exit = batch_meta.resolve_flag(cfg, "glm53_idx_early_exit", default=False, env_key=None).value
+    dsa_tuner = batch_meta.resolve_flag(cfg, "glm53_prefill_dsa_tuner", default=False, env_key=None).value
+    return DsaBlockConfig(
+        batch_meta.resolve_flag(cfg, "mla_split_q", default=bool(use_tpu)).value,
+        batch_meta.resolve_flag(cfg, "mla_masked_dense_prefill", default=bool(use_tpu)).value,
+        limits,
+        idx_kv_pages_per_block=kvb,
+        idx_q_per_block=qb,
+        enable_early_exit=early_exit,
+        dsa_tuner_enabled=dsa_tuner,
+    )
 
 
 class Glm53DsaKernels:
@@ -73,10 +91,24 @@ class Glm53DsaKernels:
     def streamindex_topk(self, q: Any, weights: Any, cache_kv: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Any:
         from rtp_llm.tpu.worker.kernels.glm53 import streamindex_topk
 
-        bq = min(128, max(1, int(q.shape[0])))
+        t_q = max(1, int(q.shape[0]))
+        bq = min(128, t_q)
+        if self.block_cfg.dsa_tuner_enabled:
+            from rtp_llm.tpu.worker.modules.mla.tuning import Glm53DsaPrefillTuner
+
+            ctx_approx = int(cache_kv.shape[0]) * int(page_indices.shape[0] // max(1, int(seq_lens.shape[0])))
+            tiles = Glm53DsaPrefillTuner().tiles(t_q, max(1024, ctx_approx), 64, 1)
+            kv_b = tiles.idx_kv_pages_per_block
+            q_b = tiles.idx_q_per_block
+        else:
+            kv_b = self.block_cfg.idx_kv_pages_per_block
+            q_b = self.block_cfg.idx_q_per_block if self.block_cfg.idx_q_per_block != (0, 0, 0) else (min(16, bq), bq, bq)
+        extra_kw: Dict[str, Any] = {}
+        if self.block_cfg.enable_early_exit:
+            extra_kw["enable_early_exit"] = True
         return streamindex_topk(
             q, weights, cache_kv, seq_lens, page_indices, cu_q_lens, dist, k=self.topk, compression_ratio=1,
-            num_kv_pages_per_block=(1, 1, 1), num_queries_per_block=(min(16, bq), bq, bq), kv_layout="head_along_sublane",
+            num_kv_pages_per_block=kv_b, num_queries_per_block=q_b, kv_layout="head_along_sublane", **extra_kw,
         )
 
     def mla_kv_update(self, k_nope: Any, k_rope: Any, cache_nope: Any, cache_rope: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Tuple[Any, Any]:
@@ -93,6 +125,14 @@ class Glm53DsaKernels:
     ) -> Any:
         _, _, jnp = sbind.require_worker_jax()
         sq = self.block_cfg.split_q_enabled
+        extra_md: Dict[str, Any] = {}
+        md_limits = self.block_cfg.masked_dense_limits
+        if self.block_cfg.dsa_tuner_enabled:
+            from rtp_llm.tpu.worker.modules.mla.tuning import Glm53DsaPrefillTuner
+
+            tiles = Glm53DsaPrefillTuner().tiles(max(1, int(q_nope.shape[0])), max(1024, int(cache_nope.shape[0])), int(q_nope.shape[1]), 1)
+            md_limits = tiles.md_limits
+            extra_md["cost_model"] = tiles.cost_model
         out = mla_dsa.mla_split_q_dispatch(
             (q_nope if sq else jnp.concatenate([q_nope, q_rope], axis=-1)),
             cache_nope,
@@ -107,8 +147,9 @@ class Glm53DsaKernels:
             seq_lens=seq_lens,
             split_q_enabled=sq,
             masked_dense_enabled=self.block_cfg.masked_dense_enabled,
-            masked_dense_limits=self.block_cfg.masked_dense_limits,
+            masked_dense_limits=md_limits,
             sparse_kwargs={"cache_layout": "sparsecore"},
+            **extra_md,
         )
         return out[..., : int(q_nope.shape[-1])]
 
