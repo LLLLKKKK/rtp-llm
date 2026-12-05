@@ -13,8 +13,18 @@ __all__ = [
 ]
 
 
-def hc_before_bf16(jnp: Any, lax: Any, h: Any, w: Any, hidden_size: int, hc_count: int) -> Tuple[Any, Any]:
+def hc_before_bf16(
+    jnp: Any, lax: Any, h: Any, w: Any, hidden_size: int, hc_count: int, *, impl: str = "xla",
+) -> Tuple[Any, Any]:
     """Qwen3.8 HyperConnection pre-block mixing returning ``(mixed [T, H], inject [T, hc])``."""
+    if impl == "pallas_fused":
+        import jax
+        if str(jax.default_backend()) == "tpu":
+            from rtp_llm.tpu.worker.kernels.hc_fused import HcWeights, hc_before_fused
+            hw = HcWeights(w.hc_norm, w.down_inject, w.mix_down, w.block_inject, w.mix_up)
+            return hc_before_fused(h, hw, hidden=int(hidden_size), hc_count=int(hc_count), eps=1e-6, interpret=False)
+    elif impl != "xla":
+        raise ValueError(f"Unknown HyperConnection impl={impl!r}; expected 'xla' or 'pallas_fused'")
     f32 = jnp.float32
     normed = grouped_gemma_rms_norm(h, w.hc_norm, hidden_size, jnp=jnp, lax=lax)
     down_inject = w.down_inject
@@ -31,8 +41,15 @@ def hc_before_bf16(jnp: Any, lax: Any, h: Any, w: Any, hidden_size: int, hc_coun
     return jnp.mean(w_up * normed.reshape(shp), axis=-2), f32(2.0) / (f32(1.0) + jnp.exp(-(inj_raw / hc_f)))
 
 
-def hc_combine_bf16(jnp: Any, h: Any, block_out: Any, inject: Any) -> Any:
+def hc_combine_bf16(jnp: Any, h: Any, block_out: Any, inject: Any, *, impl: str = "xla") -> Any:
     """Qwen3.8 HyperConnection residual injection ``h + inject * block_out``."""
+    if impl == "pallas_fused":
+        import jax
+        if str(jax.default_backend()) == "tpu":
+            from rtp_llm.tpu.worker.kernels.hc_fused import hc_combine_fused
+            return hc_combine_fused(h, block_out, inject, interpret=False)
+    elif impl != "xla":
+        raise ValueError(f"Unknown HyperConnection impl={impl!r}; expected 'xla' or 'pallas_fused'")
     f32 = jnp.float32
     return (jnp.asarray(h, f32) + (jnp.asarray(block_out, f32)[:, None, :] * jnp.asarray(inject, f32)[:, :, None]).reshape(h.shape)).astype(f32)
 
