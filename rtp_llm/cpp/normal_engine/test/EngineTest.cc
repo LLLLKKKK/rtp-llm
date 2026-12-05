@@ -1981,6 +1981,27 @@ TEST_F(NormalEngineTest, testPipelineParallelismRejectsCompactLogprobsBeforeSche
     EXPECT_FALSE(engine->makeStream(query)->hasError());
 }
 
+TEST_F(NormalEngineTest, testMixedSchedulerModeFallsBackWithoutModelSupport) {
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode = "mixed";
+    runtime_config.warm_up                                       = false;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    NormalExecutor::test_model_factory = [vocab_size = model_config.vocab_size](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(vocab_size);
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset_guard;
+    auto  engine    = std::make_shared<NormalEngine>(params, nullptr);
+    auto* scheduler = dynamic_cast<FIFOScheduler*>(&engine->getScheduler());
+    ASSERT_NE(scheduler, nullptr);
+    EXPECT_FALSE(scheduler->allow_mixed_prefill_decode_);
+}
+
 TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     CustomConfig config;
     config.role_type = RoleType::DECODE;

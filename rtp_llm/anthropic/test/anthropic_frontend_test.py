@@ -222,7 +222,7 @@ def _parse_openai_sse(raw_text: str):
     return [
         json.loads(b[len("data: ") :])
         for b in raw_text.strip().split("\r\n\r\n")
-        if b.startswith("data: ")
+        if b.startswith("data: ") and b != "data: [DONE]"
     ]
 
 

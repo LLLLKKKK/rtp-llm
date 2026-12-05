@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -135,6 +136,36 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
             with self.subTest(weight=name):
                 self.assertEqual(loaded[name].dtype, torch.bfloat16)
                 self.assertTrue(torch.equal(loaded[name], state[name].bfloat16()))
+
+    def test_vision_cos_sin_cpu_deterministic_and_matches_numpy(self):
+        n_h, n_w, dim, theta = 75, 112, 32, 10000.0
+        _vision_cos_sin.cache_clear()
+        cos1, sin1 = _vision_cos_sin(n_h, n_w, dim, theta, "cpu")
+        _vision_cos_sin.cache_clear()
+        cos2, sin2 = _vision_cos_sin(n_h, n_w, dim, theta, "cpu:0")
+
+        self.assertEqual(cos1.dtype, torch.float32)
+        self.assertEqual(sin1.dtype, torch.float32)
+        self.assertEqual(tuple(cos1.shape), (n_h * n_w, 1, dim))
+        self.assertEqual(tuple(sin1.shape), (n_h * n_w, 1, dim))
+        self.assertTrue(torch.isfinite(cos1).all())
+        self.assertTrue(torch.isfinite(sin1).all())
+        self.assertTrue(torch.equal(cos1, cos2))
+        self.assertTrue(torch.equal(sin1, sin2))
+
+        inv_freq = np.float32(1.0) / (
+            np.float32(theta)
+            ** (np.arange(0, dim, 2, dtype=np.float32) / np.float32(dim))
+        )
+        hpos = np.broadcast_to(np.arange(n_h, dtype=np.float32)[:, None], (n_h, n_w))
+        wpos = np.broadcast_to(np.arange(n_w, dtype=np.float32)[None, :], (n_h, n_w))
+        freqs = (np.stack([hpos, wpos], axis=-1).reshape(-1, 2, 1) * inv_freq).reshape(
+            -1, inv_freq.size * 2
+        )
+        expected_cos = torch.from_numpy(np.cos(freqs, dtype=np.float32)).unsqueeze(1)
+        expected_sin = torch.from_numpy(np.sin(freqs, dtype=np.float32)).unsqueeze(1)
+        self.assertTrue(torch.equal(cos1, expected_cos))
+        self.assertTrue(torch.equal(sin1, expected_sin))
 
 
 class V41VisionEmbeddingTest(TestCase):

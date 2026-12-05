@@ -1,4 +1,5 @@
 load(":defs.bzl", "SMOKE_FRAMEWORK_DEPS", "custom_smoke_test", "smoke_test")
+load("@pip_dsv4_test//:requirements.bzl", test_requirement = "requirement")
 package(default_visibility = ["//visibility:public"])
 
 # Framework source files for cross-package smoke tests.
@@ -10,6 +11,11 @@ filegroup(
         ["*.py"],
         exclude = ["*_test.py"],
     ),
+)
+
+filegroup(
+    name = "qwen_vl_test_image",
+    srcs = ["data/model/qwen_vl/1.jpeg"],
 )
 
 py_test(
@@ -80,6 +86,59 @@ py_test(
     ],
 )
 
+py_test(
+    name = "tpu_support_test",
+    srcs = [
+        "tpu_support.py",
+        "tpu_support_test.py",
+    ],
+    data = [
+        "data/model/qwen_3_5_tpu/qwen35_35b_full_feature.json",
+        "data/model/qwen_3_5_tpu/qwen35_moe_pd.json",
+        "data/model/qwen_4_exp_tpu/cpep_dpep_pd.json",
+        "data/model/qwen_4_exp_tpu/cpep_dpep_epd.json",
+        "suites_tpu.bzl",
+        "//rtp_llm/tpu:engine_test_data",
+    ],
+    env = {
+        "GPU_COUNT": "0",
+        "JAX_PLATFORMS": "cpu",
+        "TPU_NO_PY312_BUNDLE": "1",
+    },
+    legacy_create_init = 0,
+    main = "tpu_support_test.py",
+    tags = [
+        "manual",
+        "tpu",
+    ],
+    deps = [
+        "//rtp_llm:numpy",
+        "//rtp_llm/tpu:engine",
+    ],
+)
+
+py_test(
+    name = "tpu_xgrammar_smoke_test",
+    srcs = [
+        "tpu_xgrammar_smoke.py",
+        "tpu_xgrammar_smoke_test.py",
+    ],
+    env = {
+        "GPU_COUNT": "0",
+        "JAX_PLATFORMS": "cpu",
+        "TPU_NO_PY312_BUNDLE": "1",
+    },
+    legacy_create_init = 0,
+    main = "tpu_xgrammar_smoke_test.py",
+    tags = [
+        "manual",
+        "tpu",
+    ],
+    deps = [
+        test_requirement("pytest"),
+    ],
+)
+
 exports_files([
     "entry.py",
     "data/prompt_candidates.json",
@@ -137,6 +196,7 @@ load("//rtp_llm/test/smoke:suites_rocm_oss.bzl", "rocm_oss_suites")
 load("//rtp_llm/test/smoke:suites_remote_cache.bzl", "remote_cache_suites")
 load("//rtp_llm/test/smoke:suites_pp.bzl", "pp_suites")
 load("//rtp_llm/test/smoke:suites_ppu.bzl", "ppu_suites")
+load("//rtp_llm/test/smoke:suites_tpu.bzl", "tpu_suites")
 
 
 h20_oss_suites()
@@ -148,6 +208,7 @@ rocm_oss_suites()
 remote_cache_suites()
 pp_suites(gpu_type = ["H20_CU13"])
 ppu_suites()
+tpu_suites()
 
 # ============================================================================
 # Top-level CI suites (OSS plus public PPU tests)

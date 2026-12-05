@@ -1270,7 +1270,11 @@ TEST_F(BlockTreeCacheFactoryTest, PerRankBlockTransferEnginePreservesNonContiguo
     ASSERT_NE(group_set->hostPool(), nullptr);
     const auto host_tensor =
         torch::from_blob(group_set->hostPool()->blockBuffer(1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
+#if USING_CUDA || USING_ROCM
     EXPECT_TRUE(host_tensor.is_pinned());
+#else
+    EXPECT_FALSE(host_tensor.is_pinned());
+#endif
     ASSERT_EQ(group_set->devicePools().size(), 1u);
 
     const auto device_blocks = full_group->blockPool()->malloc(1);
