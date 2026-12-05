@@ -233,3 +233,41 @@ def test_callable_target_cpu_jax_sharded_matmul() -> None:
     assert tgt.model_flop_spec(wl) is MODEL_FLOP_PRESETS["mock"]
     assert tgt.monitored_compile_count() >= 1
     tgt.teardown()
+
+
+def test_s6_pool_page_size_family_default_and_num_chips() -> None:
+    from rtp_llm.tpu.worker.bench.runner_adapters import resolve_runner_page_size
+
+    wl_g = PerfWorkloadSpec(name="g", runner="glm53", phase="decode", batch_size=8, prompt_len=1, kv_cache_len=4096)
+    wl_q = PerfWorkloadSpec(name="q", runner="qwen38", phase="decode", batch_size=8, prompt_len=1, kv_cache_len=4096)
+    wl_other = PerfWorkloadSpec(name="o", runner="qwen3", phase="decode", batch_size=8, prompt_len=1, kv_cache_len=4096)
+    assert resolve_runner_page_size(wl_g, {}) == 1024
+    assert resolve_runner_page_size(wl_q, {}) == 128
+    assert resolve_runner_page_size(wl_other, {}) == 16
+    assert resolve_runner_page_size(wl_q, {"pools": {"qsa_kv": {"page_size": 256}}}) == 256
+
+    seen = []
+
+    class _PoolRunner(FakeRunner):
+        def state(self):
+            return {"compile_count": 2, "recompile_guard": {"last_executable_delta": 0}, "layer_compile": {"unique_executables": 4}, "aot_dispatch": True}
+
+    ad = RunnerPerfAdapter(runner_factory=lambda cfg: _PoolRunner(cfg))
+    wl_override = PerfWorkloadSpec(
+        name="q-chip",
+        runner="qwen38",
+        phase="decode",
+        batch_size=8,
+        prompt_len=1,
+        kv_cache_len=4096,
+        num_chips=16,
+        runner_config={"pools": {"qsa_kv": {"page_size": 64, "num_blocks": 1024}}, "dp_size": 4},
+    )
+    info = ad.setup(wl_override, DistributedBenchSpec(mesh_dp=4, mesh_tp=2))
+    assert info.global_device_count == 16
+    inp = ad.build_step_inputs(wl_override, 0)
+    assert len(inp["block_tables"][0]) == (4096 + 1 + 63) // 64
+    meta = ad.xla_cost_analysis(wl_override)
+    assert meta["recompile_guard"]["last_executable_delta"] == 0 and meta["aot_dispatch"] is True
+    seen.append(inp)
+    ad.teardown()

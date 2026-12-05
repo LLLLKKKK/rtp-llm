@@ -367,3 +367,31 @@ def test_help_text_has_no_forbidden_hint() -> None:
     text = build_arg_parser().format_help()
     assert "-m rtp_llm.tpu." not in text
     assert "bench_jax_perf.py" in text
+
+
+def test_s6_cli_flags_parsed() -> None:
+    args = _args(
+        "--runner",
+        "glm53",
+        "--phase",
+        "prefill",
+        "--batch-sizes",
+        "1",
+        "--prompt-lens",
+        "4096",
+        "--num-chips",
+        "16",
+        "--accept-rate",
+        "0.7",
+        "--reuse-runner",
+        "--model-flop-json",
+        '{"model_name":"glm53","active_params_b":40.3,"num_layers":78,"hidden_size":6144,"attn_span_cap":2048,"prefill_weight_bytes_override":1.2e11}',
+    )
+    wls = parse_workloads_from_args(args)
+    assert len(wls) == 1
+    assert wls[0].num_chips == 16
+    assert wls[0].accept_rate == pytest.approx(0.7)
+    assert wls[0].model_flop_override is not None
+    assert wls[0].model_flop_override.attn_span_cap == 2048
+    assert wls[0].model_flop_override.prefill_weight_bytes_override == pytest.approx(1.2e11)
+    assert args.reuse_runner is True

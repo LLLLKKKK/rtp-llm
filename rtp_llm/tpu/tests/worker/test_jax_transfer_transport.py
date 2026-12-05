@@ -519,3 +519,18 @@ def test_bench_pd_dma_dry_run_cpu() -> None:
     _require_jax_transfer()
     from rtp_llm.tpu.tests.worker import bench_pd_dma
     assert bench_pd_dma.main(["--dry-run", "--contexts", "4096", "--iters", "1", "--warmup", "0"]) == 0
+
+
+def test_primary_tcp_default_and_auto_select_without_transfer_ext() -> None:
+    from rtp_llm.tpu.worker.runtime.kv_transport import AutoSelectKvTransport, TcpKvWireTransport, create_kv_transport
+
+    # Binding Directive #1: unconfigured default creates TcpKvWireTransport (scalable across arbitrary hosts/DCN).
+    assert type(create_kv_transport()) is TcpKvWireTransport
+    assert type(create_kv_transport({})) is TcpKvWireTransport
+    assert type(create_kv_transport({"kv_transport_mode": "tcp"})) is TcpKvWireTransport
+    auto = create_kv_transport({"kv_transport_mode": "auto"})
+    assert type(auto) is AutoSelectKvTransport
+    remote_ep = protocol.DmaEndpointInfo(host="10.99.0.2", control_address="10.99.0.2:19999", dma_supported=True)
+    verdict = auto.select_path(remote_ep)
+    assert verdict.selected_path == "tcp" and not verdict.dma_eligible
+    auto.close()

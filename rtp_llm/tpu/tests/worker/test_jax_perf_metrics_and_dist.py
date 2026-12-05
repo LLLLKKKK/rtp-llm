@@ -400,3 +400,49 @@ def test_mock_targets_with_barrier_end_to_end_skew():
     assert out[0] == out[1] and len(out[0]) == 2
     skew = compute_skew_summary([list(out[0])])
     assert skew.max_minus_min_ms > 2.0 and skew.max_min_ratio > 1.5
+
+
+def test_s6_attn_span_cap_override_and_host_dispatch_fraction() -> None:
+    from rtp_llm.tpu.worker.bench.contracts import IterationSample, ModelFlopSpec
+    from rtp_llm.tpu.worker.bench.metrics import compute_host_dispatch_fraction, estimate_step_hbm_bytes_per_chip
+
+    wl = _wl("prefill", prompt_len=8192)
+    cap_spec = ModelFlopSpec(
+        model_name="cap",
+        active_params_b=6.1,
+        total_params_b=125.4,
+        num_layers=12,
+        hidden_size=2560,
+        num_q_heads=24,
+        num_kv_heads=2,
+        head_dim=256,
+        kv_bytes_per_token_per_layer=2048.0,
+        weight_bytes_per_param=1.0,
+        attn_span_cap=2048,
+        prefill_weight_bytes_override=1.24e11,
+    )
+    uncap_spec = ModelFlopSpec(
+        model_name="uncap",
+        active_params_b=6.1,
+        total_params_b=125.4,
+        num_layers=12,
+        hidden_size=2560,
+        num_q_heads=24,
+        num_kv_heads=2,
+        head_dim=256,
+        kv_bytes_per_token_per_layer=2048.0,
+        weight_bytes_per_param=1.0,
+        attn_span_cap=0,
+    )
+    assert estimate_step_flops(wl, cap_spec) < estimate_step_flops(wl, uncap_spec)
+    assert estimate_step_hbm_bytes(wl, cap_spec) == pytest.approx(1.24e11 + 12 * 2048.0 * 8192 * wl.batch_size)
+
+    wl_d = PerfWorkloadSpec(name="glm-d", runner="glm53", phase="decode", batch_size=16, prompt_len=1, kv_cache_len=4096)
+    per_chip = estimate_step_hbm_bytes_per_chip(wl_d, MODEL_FLOP_PRESETS["glm53"], 8)
+    assert per_chip > 18.95e9
+
+    samples = [
+        IterationSample(0, 10.0, 2.0, 8.0, 16, False, 0),
+        IterationSample(1, 10.0, 4.0, 6.0, 16, False, 0),
+    ]
+    assert compute_host_dispatch_fraction(samples) == pytest.approx(0.30)

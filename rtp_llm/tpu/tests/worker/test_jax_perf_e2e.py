@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -128,3 +129,40 @@ def test_real_cpu_jax_sharded_matmul_zero_recompile_and_nonzero_mfu() -> None:
     assert rep.utilization.tokens_per_sec > 0
     assert rep.utilization.mfu_pct > 0
     json.dumps(rep.to_dict(), default=str)
+
+
+def test_e2e_dry_run_s6_flags_schema_compatible(tmp_path) -> None:
+    from rtp_llm.tpu.worker.bench import cli as bench_cli
+
+    out_json = os.path.join(str(tmp_path), "s6_dry.json")
+    rc = bench_cli.main(
+        [
+            "--dry-run",
+            "--phase",
+            "decode,mtp_round",
+            "--batch-sizes",
+            "8",
+            "--prompt-lens",
+            "1",
+            "--kv-cache-lens",
+            "4096",
+            "--mtp-k",
+            "3",
+            "--num-chips",
+            "16",
+            "--accept-rate",
+            "0.7",
+            "--reuse-runner",
+            "--model-flop-json",
+            '{"model_name":"glm53_exact","active_params_b":40.3,"num_layers":78,"hidden_size":6144}',
+            "--output-json",
+            out_json,
+        ]
+    )
+    assert rc == 0
+    with open(out_json, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    assert payload["schema"] == "jax_perf_v1"
+    assert len(payload["reports"]) == 2
+    assert payload["reports"][0]["workload"]["num_chips"] == 16
+    assert payload["reports"][0]["workload"]["accept_rate"] == pytest.approx(0.7)
