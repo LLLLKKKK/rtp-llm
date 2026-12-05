@@ -421,6 +421,8 @@ struct PyModelInputs {
     // scheduling can consume these without synchronizing device tensors.
     torch::Tensor input_ids_host;
     torch::Tensor text_tokens_mask_host;
+    bool          compute_lm_head       = false;
+    bool          return_sampled_tokens = false;
 
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
@@ -444,6 +446,9 @@ struct PyModelOutputs {
     // computed from pre-norm proposal hidden. The sampler adds the Markov term.
     // Explicit output ownership lets CUDA graph replay return current values.
     torch::Tensor dspark_confidence_hidden_logits;
+    torch::Tensor logits;
+    torch::Tensor sampled_tokens;
+    torch::Tensor sampled_probs;
 
     PyModelOutputs() = default;
 

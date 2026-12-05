@@ -354,11 +354,15 @@ bool BlockTreeEvictor::submitEvictionTask(std::vector<TransferDescriptor>    des
 
 size_t BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count) {
     auto* watermark_strategy = watermarkStrategy(source_tier);
-    if (!watermark_strategy || watermark_strategy->targetTier() == Tier::NONE) {
+    if (!watermark_strategy) {
         return 0;
     }
-    const Tier  target_tier = watermark_strategy->targetTier();
     const auto& group_set   = *tree_->groupSets()[group_set_id];
+    const Tier  raw_target  = watermark_strategy->targetTier();
+    const Tier  target_tier = (raw_target == Tier::DISK && !group_set.diskPool()) ? Tier::NONE : raw_target;
+    if (target_tier == Tier::NONE) {
+        return 0;
+    }
     auto*       counters =
         getEvictionVictimCounters(EvictionVictimTrigger::WATERMARK, source_tier, group_set.groupType(), /*drop=*/false);
     auto batch =
@@ -556,13 +560,17 @@ bool BlockTreeEvictor::scheduleWatermarkGroupLocked(size_t                      
                                                     Tier                         tier,
                                                     std::optional<TierWatermark> watermark,
                                                     bool&                        waiting_for_budget) {
-    const auto& group_set          = *tree_->groupSets()[group_set_id];
-    auto&       watermark_strategy = *watermarkStrategy(tier);
+    const auto& group_set = *tree_->groupSets()[group_set_id];
+    if (tier == Tier::DISK && !group_set.diskPool()) {
+        return false;
+    }
+    auto& watermark_strategy = *watermarkStrategy(tier);
     if (!watermark_strategy.startWatermark(group_set_id, watermark)) {
         watermark_strategy.finishTransferRound(group_set);
         return false;
     }
-    const Tier   target_tier = watermark_strategy.targetTier();
+    const Tier   raw_target  = watermark_strategy.targetTier();
+    const Tier   target_tier = (raw_target == Tier::DISK && !group_set.diskPool()) ? Tier::NONE : raw_target;
     const size_t required    = watermark_strategy.computeWatermarkEvictCount(group_set, pending_release_counts_);
     if (target_tier == Tier::NONE) {
         return batchDropLocked(
@@ -1211,11 +1219,13 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask& task, DropBatchCon
 
     const auto append_desc = [&](TreeNode* node, size_t group_set_id, Tier source_tier) {
         const GroupSetResource& resource = node->group_set_resources[group_set_id];
+        const Tier              clamped_target =
+            (target_tier == Tier::DISK && !group_sets[group_set_id]->diskPool()) ? Tier::NONE : target_tier;
         task.cascade_descs.emplace_back(node,
                                         group_set_id,
                                         /*path_index=*/0,
                                         source_tier,
-                                        target_tier,
+                                        clamped_target,
                                         resource.getBlocks(source_tier),
                                         /*initial_owner=*/true);
     };

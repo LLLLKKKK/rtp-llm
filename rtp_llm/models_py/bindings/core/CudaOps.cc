@@ -1,4 +1,5 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#include "rtp_llm/models_py/bindings/core/ExecOpsPackedMask.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 #include "rtp_llm/models_py/bindings/core/OpData.h"
@@ -33,13 +34,6 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
-
-torch::Tensor contiguousCpuTensor(const torch::Tensor& tensor) {
-    if (tensor.device().is_cpu() && tensor.is_contiguous()) {
-        return tensor;
-    }
-    return tensor.cpu().contiguous();
-}
 
 #if USING_CUDA
 template<typename Stream>
@@ -83,50 +77,6 @@ void launchPackedMaskLogits(const torch::Tensor& logits,
 #undef INVOKE_PACKED_MASK_LOGITS
 }
 #endif
-
-void applyPackedMaskLogitsCpuFallback(const torch::Tensor& logits,
-                                      const torch::Tensor& packed_allow_mask,
-                                      const torch::Tensor& row_indices,
-                                      size_t               vocab_size) {
-    // ROCm and other backends without a native packed-mask kernel deliberately
-    // fall back to CPU. The work is O(mask_rows * vocab_size) over only the
-    // current logits and mask; it never replays the generated prefix. Blocking
-    // copies keep the temporary CPU tensors alive until masked logits reach the
-    // caller's device.
-    auto logits_cpu = contiguousCpuTensor(logits);
-    auto mask_cpu   = contiguousCpuTensor(packed_allow_mask);
-    auto rows_cpu   = row_indices.defined() ? contiguousCpuTensor(row_indices) : torch::Tensor{};
-
-    const int64_t logits_rows    = logits_cpu.dim() == 1 ? 1 : logits_cpu.size(0);
-    const int64_t logits_columns = logits_cpu.dim() == 1 ? logits_cpu.size(0) : logits_cpu.size(1);
-    const int64_t mask_rows      = mask_cpu.size(0);
-    const int64_t bitmask_words  = mask_cpu.size(1);
-    const auto*   mask_data      = mask_cpu.data_ptr<int32_t>();
-    const auto*   row_data       = rows_cpu.defined() ? rows_cpu.data_ptr<int32_t>() : nullptr;
-
-    AT_DISPATCH_FLOATING_TYPES_AND2(
-        at::ScalarType::Half, at::ScalarType::BFloat16, logits_cpu.scalar_type(), "packedMaskLogitsCpuFallback", [&] {
-            auto* logits_data = logits_cpu.data_ptr<scalar_t>();
-            for (int64_t compact_row = 0; compact_row < mask_rows; ++compact_row) {
-                const int64_t logits_row = row_data == nullptr ? compact_row : row_data[compact_row];
-                if (logits_row < 0 || logits_row >= logits_rows) {
-                    continue;
-                }
-                const auto* mask_row        = mask_data + compact_row * bitmask_words;
-                auto*       logits_row_data = logits_data + logits_row * logits_columns;
-                for (size_t token = 0; token < vocab_size; ++token) {
-                    const uint32_t word = static_cast<uint32_t>(mask_row[token / 32]);
-                    if ((word & (1u << (token % 32))) == 0u) {
-                        logits_row_data[token] = static_cast<scalar_t>(-std::numeric_limits<float>::max());
-                    }
-                }
-            }
-        });
-
-    if (logits.data_ptr() != logits_cpu.data_ptr()) {
-        logits.copy_(logits_cpu, /*non_blocking=*/false);
-    }
-}
 
 }  // namespace
 

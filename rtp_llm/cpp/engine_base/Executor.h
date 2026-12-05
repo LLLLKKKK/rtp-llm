@@ -33,6 +33,10 @@ public:
         return absl::OkStatus();
     }
 
+    virtual bool hasPendingAsyncWork() const {
+        return false;
+    }
+
     // Batch-recording helpers shared by executors. They cannot live in
     // rtp_llm/cpp/observability: engine_base/stream already depends on that
     // library (RecordedBatch in StreamGroups, identity publishing in

@@ -526,7 +526,10 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         const auto& first   = cache_topology->group(members.front());
         const auto& backing = backing_layouts[group_set_id];
         const auto usable_blocks = [&](const TierBlockNumOverrides& tier_counts, size_t& remaining_bytes) {
-            const size_t blocks = tier_counts.at(first.policy.group_type);
+            const auto   it     = tier_counts.find(first.policy.group_type);
+            const size_t blocks = (it == tier_counts.end() && backing.payload_bytes == 0) ?
+                                      static_cast<size_t>(first.block_num) :
+                                      tier_counts.at(first.policy.group_type);
             RTP_LLM_CHECK_WITH_INFO(blocks >= 2 && blocks <= static_cast<size_t>(std::numeric_limits<BlockIdxType>::max())
                                         && (backing.pool_stride == 0 || blocks <= remaining_bytes / backing.pool_stride),
                                     "BlockTreeCache capacity exceeds the local budget or block ID range");
