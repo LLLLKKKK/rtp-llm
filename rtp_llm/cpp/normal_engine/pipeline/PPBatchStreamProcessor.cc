@@ -7,7 +7,7 @@
 #include <utility>
 
 #include <ATen/Generator.h>
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #else
 #include <ATen/CPUGeneratorImpl.h>
@@ -486,7 +486,7 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
         if (new_request) {
             state.cum_log_probs = torch::zeros({stream_sequence_count}, torch::kFloat32);
             if (sampling_plan.random_seeds[stream_idx].has_value()) {
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
                 state.generator = torch::make_generator<torch::CUDAGeneratorImpl>();
 #else
                 state.generator = torch::make_generator<torch::CPUGeneratorImpl>();

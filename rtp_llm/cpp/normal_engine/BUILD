@@ -88,6 +88,7 @@ cc_library(
         "//rtp_llm/cpp/utils:tensor_debug_utils",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/cpp/multimodal_processor:multimodal_input_utils",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
@@ -116,6 +117,8 @@ cc_library(
         ],
         "//conditions:default": [
             "//rtp_llm/models_py/bindings/rocm/kernels:mtp_target_verify_prepare",
+            "//rtp_llm/cpp/normal_engine/tpu:tpu_executor",
+            "//rtp_llm/cpp/normal_engine/tpu:tpu_helpers",
         ],
     }) + torch_deps(),
     visibility = ["//visibility:public"],

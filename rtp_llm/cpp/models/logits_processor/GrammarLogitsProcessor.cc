@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/logits_processor/GrammarLogitsProcessor.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -259,7 +260,7 @@ private:
         // A state owns an immutable snapshot: the next matcher update may
         // build another mask while this one is still being uploaded. PyTorch's
         // pinned allocator retains the allocation until the async copy ends.
-        return torch::full({1, words}, -1, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        return torch::full({1, words}, -1, maybePinnedHostOptions(torch::kInt32));
     }
 
     ErrorInfo applyState(const torch::Tensor& logits, const DeviceMaskState& state, int64_t eos_token_id) {
